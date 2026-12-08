@@ -1324,7 +1324,9 @@ impl OutboundStreamHandler for HostOutboundStream {
         _stream: Option<AnyStream>,
     ) -> io::Result<AnyStream> {
         let info = SessionInfo::of(sess);
-        Ok(self.0.host.stream(&info, &self.0.via).await?.0)
+        Ok(crate::adapter::without_direct_tcp(
+            self.0.host.stream(&info, &self.0.via).await?.0,
+        ))
     }
 
     fn network_changed(&self, _change: &crate::net::network::NetworkChange) {

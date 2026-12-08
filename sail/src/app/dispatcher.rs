@@ -1074,7 +1074,9 @@ impl Dispatcher {
                     reply.succeeded();
                 }
                 if let Some(how) = sess.route.tls_fragment {
-                    rhs = Box::new(crate::transport::fragment::FragmentStream::new(rhs, how));
+                    rhs = Box::new(crate::transport::fragment::FragmentStream::from_proxy(
+                        rhs, how,
+                    ));
                 }
                 let elapsed = tokio::time::Instant::now().duration_since(handshake_start);
 
