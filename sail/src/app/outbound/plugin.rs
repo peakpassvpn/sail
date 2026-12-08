@@ -353,7 +353,10 @@ impl OutboundStreamHandler for ExternalOutboundStreamHandlerProxy {
         tracing::trace!("handling outbound stream");
         // As a built-in outbound waits for it, to go out with the header.
         let first = crate::net::peek_tcp_one_off(lhs).await;
-        self.0.handle_first(sess, first, stream).await
+        self.0
+            .handle_first(sess, first, stream)
+            .await
+            .map(crate::adapter::without_direct_tcp)
     }
 }
 
