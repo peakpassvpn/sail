@@ -46,8 +46,12 @@ impl<S> WebSocketToStream<S> {
     }
 }
 
+// Not `Interrupted`: that kind says nothing went wrong and the call is worth
+// making again, and callers make it again at once (`read_exact`, `write_all`,
+// `copy`). A connection that is over has nothing else to answer, so they
+// would never return.
 fn broken_pipe() -> io::Error {
-    io::Error::new(io::ErrorKind::Interrupted, "broken pipe")
+    io::Error::new(io::ErrorKind::BrokenPipe, "broken pipe")
 }
 
 fn invalid_frame() -> io::Error {
@@ -167,7 +171,9 @@ impl<S: Sink<Message> + Unpin> AsyncWrite for WebSocketToStream<S> {
 #[cfg(test)]
 mod tests {
     use futures::channel::mpsc;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_tungstenite::WebSocketStream;
+    use tungstenite::protocol::Role;
 
     use super::*;
 
@@ -217,6 +223,38 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A WebSocket connection over an in-memory pipe, and the peer's end of
+    /// the pipe.
+    async fn connection() -> (
+        WebSocketToStream<WebSocketStream<tokio::io::DuplexStream>>,
+        tokio::io::DuplexStream,
+    ) {
+        let (ours, theirs) = tokio::io::duplex(1024);
+        let ws = WebSocketStream::from_raw_socket(ours, Role::Server, None).await;
+        (WebSocketToStream::new(ws, false), theirs)
+    }
+
+    /// A connection that is over fails for good, in both directions and
+    /// however often it is asked. `Interrupted` is the one kind a caller
+    /// answers by asking again at once, which on a connection with nothing
+    /// more to say never ends.
+    #[test]
+    fn a_finished_connection_does_not_ask_to_be_tried_again() {
+        runtime().block_on(async {
+            let (mut stream, theirs) = connection().await;
+            drop(theirs);
+
+            // The first read meets the peer gone without a closing
+            // handshake, the second a stream that has already ended.
+            for _ in 0..2 {
+                let read = stream.read(&mut [0u8; 16]).await.unwrap_err();
+                assert_eq!(read.kind(), io::ErrorKind::BrokenPipe, "{read}");
+            }
+            let written = stream.write(b"too late").await.unwrap_err();
+            assert_eq!(written.kind(), io::ErrorKind::BrokenPipe, "{written}");
+        });
     }
 
     #[test]
