@@ -290,6 +290,60 @@ fn test_shadowtls_sail_to_sail() -> anyhow::Result<()> {
     })
 }
 
+/// Echoes a few packets through one UDP association of the SOCKS server at
+/// `socks_port`: every one of them has to come back.
+async fn echo_datagrams(socks_port: u16) -> anyhow::Result<()> {
+    let (echo, server) = common::run_udp_echo_server("127.0.0.1:0").await?;
+    let server = tokio::spawn(server);
+    let result = async {
+        let sess = session_to(echo);
+        let dgram = timeout(
+            Duration::from_secs(5),
+            common::new_socks_datagram("127.0.0.1", socks_port, &sess, None, None),
+        )
+        .await??;
+        let (mut r, mut s) = dgram.split();
+        for i in 0..3u8 {
+            let msg = vec![i; 100 + i as usize * 500];
+            s.send_to(&msg, &sess.destination).await?;
+            let mut buf = vec![0u8; 4096];
+            let (n, from) = timeout(Duration::from_secs(5), r.recv_from(&mut buf))
+                .await
+                .map_err(|_| anyhow::anyhow!("udp packet {}: no echo", i))??;
+            anyhow::ensure!(buf[..n] == msg[..], "udp echo mismatch");
+            anyhow::ensure!(from == sess.destination, "udp echo from {}", from);
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    server.abort();
+    result
+}
+
+// app(socks) -> sail(ss, udp over tcp, shadowtls) -> sail(shadowtls, ss; alice only) -> echo
+//
+// ShadowTLS carries streams, so UDP gets through it over TCP. Its datagrams
+// come in through the ShadowTLS inbound, in sessions that are its detour's.
+#[test]
+fn test_shadowtls_udp_over_tcp_sail_to_sail() -> anyhow::Result<()> {
+    let certs = certs("sail-udp")?;
+    let handshake = handshake_server(&certs)?;
+    common::retry_port_clash(|| {
+        let [server_port, socks] = common::free_ports();
+        let mut client = client(socks, server_port, PASSWORD, &certs);
+        client["outbounds"][0]["udp_over_tcp"] =
+            serde_json::json!({ "enabled": true, "version": 2 });
+        let rt = runtime()?;
+        let ids = common::run_sail_instances(
+            &rt,
+            vec![server(server_port, handshake), client.to_string()],
+        )?;
+        let result = rt.block_on(echo_datagrams(socks));
+        common::shutdown_instances(&rt, ids);
+        result
+    })
+}
+
 // app(socks) -> sail(ss, shadowtls) -> sing-box(shadowtls, ss) -> echo
 #[test]
 #[ignore = "needs sing-box"]
