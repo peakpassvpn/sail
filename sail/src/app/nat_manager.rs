@@ -595,7 +595,7 @@ impl NatManager {
         // from inbound listener might have a default (empty) destination.
         sess.destination = pkt.dst_addr.clone();
 
-        self.add_session(sess, dgram_src.clone(), client_ch_tx.clone(), &mut guard)
+        self.add_session(sess, key.clone(), client_ch_tx.clone(), &mut guard)
             .await;
 
         debug!(
@@ -610,10 +610,15 @@ impl NatManager {
         drop(guard);
     }
 
+    /// Adds the session that was looked for under `key` and not found. The
+    /// key is the one of the lookup, not made again from `sess`: an inbound
+    /// that hands its connections on to another (ShadowTLS, to its detour)
+    /// passes sessions carrying the other's tag, and a session stored under
+    /// that tag is not found by the datagrams that follow.
     async fn add_session<'a>(
         &self,
         mut sess: Session,
-        raddr: DatagramSource,
+        key: NatKey,
         client_ch_tx: Sender<UdpPacket>,
         guard: &mut MutexGuard<'a, SessionMap>,
     ) {
@@ -631,7 +636,6 @@ impl NatManager {
             .get(&sess.inbound_tag)
             .copied()
             .unwrap_or(crate::config::model::DEFAULT_UDP_TIMEOUT);
-        let key = NatKey::new(&sess.inbound_tag, &raddr);
         #[cfg(feature = "internal-udp-target-diagnostics")]
         let diagnostic_trace = self.dispatcher.udp_target_trace(&sess.destination);
         let generation = PendingAnswers::default();
@@ -659,7 +663,7 @@ impl NatManager {
         // Spawns a new task for dispatching to avoid blocking the current task,
         // because we have stream type transports for UDP traffic, establishing a
         // TCP stream would block the task.
-        let raddr_cloned = raddr.clone();
+        let raddr_cloned = key.source.clone();
         let span = sess.span();
         let tasks = self.tasks.clone();
         self.tasks.spawn(
@@ -1303,6 +1307,69 @@ mod tests {
             .await;
         assert!(scope.stop(Duration::from_secs(1)).await.clean());
     }
+
+    /// A session is found again under the tag its datagrams come in with,
+    /// whatever tag the session itself carries. The two differ behind an
+    /// inbound that hands its connections on to another, as ShadowTLS does
+    /// to its detour: the datagrams come in through the one, and the
+    /// session is the other's.
+    #[cfg(feature = "outbound-direct")]
+    #[tokio::test]
+    async fn a_session_carrying_another_inbounds_tag_is_found_again() {
+        use tokio::net::UdpSocket;
+        use tokio::time::timeout;
+
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = crate::config::Config::from_json(
+            &serde_json::json!({ "outbounds": [{ "type": "direct", "tag": "direct" }] })
+                .to_string(),
+        )
+        .unwrap();
+        let instance = instance(&config).await;
+        let scope = instance.env.scope.clone();
+        let nat = NatManager::new(instance.dispatcher.clone(), &config.inbounds);
+        scope
+            .enter(async {
+                let source = DatagramSource::new("192.0.2.1:50000".parse().unwrap(), None);
+                let sess = Session {
+                    network: Network::Udp,
+                    inbound_tag: "detour".to_string(),
+                    ..Default::default()
+                };
+                let (client, mut received) = mpsc::channel(1);
+                let destination = SocksAddr::Ip(target.local_addr().unwrap());
+                let mut peers = HashSet::new();
+                for n in 0..3u8 {
+                    nat.send(
+                        Some(&sess),
+                        &source,
+                        "listener",
+                        &client,
+                        UdpPacket::new(vec![n], SocksAddr::Ip(source.address), destination.clone()),
+                    )
+                    .await;
+                    let mut buf = [0; 16];
+                    let (len, peer) = timeout(Duration::from_secs(2), target.recv_from(&mut buf))
+                        .await
+                        .unwrap_or_else(|_| panic!("packet {n} never reached its target"))
+                        .unwrap();
+                    assert_eq!(buf[..len], [n]);
+                    peers.insert(peer);
+                    target.send_to(&buf[..len], peer).await.unwrap();
+                    let answer = timeout(Duration::from_secs(2), received.recv())
+                        .await
+                        .unwrap_or_else(|_| panic!("the answer to packet {n} never came back"))
+                        .unwrap();
+                    assert_eq!(answer.data, [n]);
+                }
+                assert_eq!(peers.len(), 1, "one source is one session, with one socket");
+                assert_eq!(nat.sessions.lock().await.len(), 1);
+                assert!(nat.end_source("listener", &source).await);
+            })
+            .await;
+        assert!(scope.stop(Duration::from_secs(1)).await.clean());
+    }
+
     /// Real SOCKS dispatch is held after its UDP ASSOCIATE request. While
     /// it awaits, end/recreate the key and start a real DNS exchange on it.
     #[cfg(all(feature = "outbound-direct", feature = "outbound-socks"))]
