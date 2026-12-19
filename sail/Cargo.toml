@@ -1,6 +1,6 @@
 [package]
 name = "sail"
-version = "0.26.0-pre.1"
+version = "0.26.0"
 edition = "2021"
 license = "Apache-2.0"
 build = "build.rs"
@@ -55,6 +55,7 @@ all-endpoints = [
     "inbound-hysteria2",
     "inbound-tuic",
     "inbound-anytls",
+    "inbound-sail",
     "inbound-shadowtls",
     "inbound-direct",
     "inbound-redirect",
@@ -89,6 +90,7 @@ all-endpoints = [
     "outbound-hysteria2",
     "outbound-tuic",
     "outbound-anytls",
+    "outbound-sail",
     "outbound-shadowtls",
     "outbound-select",
     "outbound-urltest",
