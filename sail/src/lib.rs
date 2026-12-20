@@ -51,7 +51,7 @@ mod include;
 #[cfg(feature = "muxcore")]
 pub mod muxcore;
 pub mod net;
-pub(crate) mod platform;
+pub mod platform;
 pub mod protocol;
 #[cfg(feature = "quiccore")]
 pub mod quiccore;

@@ -20,10 +20,7 @@
 //! The encoder is plain bytes and builds everywhere, so its tests run on
 //! any host; talking to the kernel is Linux only.
 
-#![cfg_attr(
-    not(all(target_os = "linux", any(feature = "inbound-tun", test))),
-    allow(dead_code)
-)]
+#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
 mod batch;
 mod expr;
@@ -50,8 +47,8 @@ pub(crate) fn older_notation(line: &str) -> String {
 
 pub use batch::*;
 pub use expr::*;
-#[cfg(all(target_os = "linux", any(feature = "inbound-tun", test)))]
-pub use socket::list_tables;
+#[cfg(target_os = "linux")]
+pub use socket::{list_tables, TableInfo};
 
 /// An nf_tables family, as the `NFPROTO_*` numbers have it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -113,7 +110,6 @@ pub enum Error {
 
 impl Error {
     /// The errno the kernel or the socket failed with.
-    #[cfg(test)]
     pub fn errno(&self) -> Option<i32> {
         match self {
             Error::Kernel { errno, .. } => Some(*errno),
