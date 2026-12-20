@@ -158,11 +158,9 @@ fn counter() -> Part {
 
 fn then(v: Verdict) -> Part {
     let word = match &v {
-        #[cfg(test)]
         Verdict::Accept => "accept",
         Verdict::Drop => "drop",
         Verdict::Return => "return",
-        #[cfg(test)]
         Verdict::Jump(_) | Verdict::Goto(_) => unreachable!("the ruleset has one level"),
     };
     part([verdict(v)], word)
@@ -727,7 +725,9 @@ impl Builder<'_> {
         let hook_word = match hook {
             Hook::Prerouting => "prerouting",
             Hook::Input => "input",
+            Hook::Forward => "forward",
             Hook::Output => "output",
+            Hook::Postrouting => "postrouting",
         };
         self.built.chains.push((
             format!(
