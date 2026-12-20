@@ -15,8 +15,9 @@ use super::Family;
 pub enum Reg {
     Verdict = 0,
     R1 = 1,
-    #[cfg(test)]
     R2 = 2,
+    R3 = 3,
+    R4 = 4,
 }
 
 /// `meta` keys (`enum nft_meta_keys`).
@@ -56,12 +57,14 @@ pub enum PayloadBase {
 /// Which way `byteorder` converts (`enum nft_byteorder_ops`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ByteorderOp {
+    Ntoh = 0,
     Hton = 1,
 }
 
 /// Which extension headers `exthdr` walks (`enum nft_exthdr_op`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExthdrOp {
+    Ipv6 = 0,
     TcpOpt = 1,
 }
 
@@ -74,10 +77,13 @@ pub const NAT_RANGE_PROTO_SPECIFIED: u32 = 0x2;
 
 /// `queue` flag: accept rather than drop when no one listens.
 pub const QUEUE_FLAG_BYPASS: u16 = 0x1;
+/// `queue` flag: spread over the queues by CPU rather than by flow hash.
+pub const QUEUE_FLAG_CPU_FANOUT: u16 = 0x2;
 
 /// The kind of `nat` (`enum nft_nat_types`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NatKind {
+    Snat = 0,
     Dnat = 1,
 }
 
@@ -88,7 +94,6 @@ pub enum NatKind {
 pub enum RejectKind {
     Icmp = 0,
     TcpRst = 1,
-    #[cfg(test)]
     Icmpx = 2,
 }
 
@@ -96,13 +101,10 @@ pub enum RejectKind {
 /// register.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Verdict {
-    #[cfg(test)]
     Accept,
     Drop,
     Return,
-    #[cfg(test)]
     Jump(String),
-    #[cfg(test)]
     Goto(String),
 }
 
@@ -128,7 +130,6 @@ impl SetRef {
         &self.name
     }
 
-    #[cfg(test)]
     pub fn id(&self) -> Option<u32> {
         self.id
     }
@@ -342,14 +343,11 @@ impl Expr {
             // expr/verdict.go:66-99: the code as a big-endian s32, the
             // chain for a jump or goto.
             Expr::Verdict(verdict) => {
-                let (code, chain): (i32, Option<&str>) = match verdict {
-                    #[cfg(test)]
+                let (code, chain) = match verdict {
                     Verdict::Accept => (NF_ACCEPT, None),
                     Verdict::Drop => (NF_DROP, None),
                     Verdict::Return => (NFT_RETURN, None),
-                    #[cfg(test)]
                     Verdict::Jump(chain) => (NFT_JUMP, Some(chain)),
-                    #[cfg(test)]
                     Verdict::Goto(chain) => (NFT_GOTO, Some(chain)),
                 };
                 a.be32(NFTA_IMMEDIATE_DREG, Reg::Verdict as u32);

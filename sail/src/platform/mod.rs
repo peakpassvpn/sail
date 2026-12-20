@@ -4,7 +4,7 @@
 // Linux only; its encoder builds everywhere under test so it is tested on
 // any host.
 #[cfg(any(target_os = "linux", test))]
-pub(crate) mod nft;
+pub mod nft;
 
 // auto_redirect's routing, Linux only; its commands are tested on macOS too.
 #[cfg(all(

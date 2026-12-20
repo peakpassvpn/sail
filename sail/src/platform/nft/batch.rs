@@ -61,12 +61,15 @@ impl ChainType {
 pub enum Hook {
     Prerouting = 0,
     Input = 1,
+    Forward = 2,
     Output = 3,
+    Postrouting = 4,
 }
 
 /// A base chain's default verdict.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Policy {
+    Drop = 0,
     Accept = 1,
 }
 
@@ -102,7 +105,6 @@ impl Chain {
         }
     }
 
-    #[cfg(test)]
     pub fn regular(name: impl Into<String>) -> Chain {
         Chain {
             name: name.into(),
@@ -135,8 +137,8 @@ impl KeyType {
     pub const IPV4_ADDR: KeyType = KeyType::new(7, 4, ByteOrder::Big);
     pub const IPV6_ADDR: KeyType = KeyType::new(8, 16, ByteOrder::Big);
     pub const INET_PROTO: KeyType = KeyType::new(12, 1, ByteOrder::Host);
-    #[cfg(test)]
     pub const INET_SERVICE: KeyType = KeyType::new(13, 2, ByteOrder::Big);
+    pub const MARK: KeyType = KeyType::new(19, 4, ByteOrder::Host);
     /// A host-order key. The kernel orders an interval set's keys as
     /// bytes, so ranges of host-order numbers need them in big-endian
     /// order (nft adds a byteorder expression to the lookup); plain sets
@@ -245,7 +247,6 @@ impl SetElem {
 
     /// The addresses of the prefix `addr/len`, host bits ignored, as
     /// `ip_range` gives them.
-    #[cfg(test)]
     pub fn ip_prefix(addr: IpAddr, len: u8) -> Vec<SetElem> {
         match addr {
             IpAddr::V4(addr) => {
@@ -293,7 +294,6 @@ impl Batch {
         Batch::default()
     }
 
-    #[cfg(test)]
     pub fn is_empty(&self) -> bool {
         self.messages.is_empty()
     }
@@ -520,7 +520,6 @@ impl Batch {
 
     /// What each message does, in order: "creating rule 3 in chain
     /// output", say.
-    #[cfg(test)]
     pub fn descriptions(&self) -> impl Iterator<Item = &str> + '_ {
         self.messages.iter().map(|m| m.what.as_str())
     }
