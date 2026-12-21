@@ -373,11 +373,13 @@ struct ChainInfo {
 /// A ruleset as it is built: the batch, and its text.
 pub(super) struct Built {
     pub batch: Batch,
+    #[cfg(test)]
     table: String,
     sets: Vec<String>,
     chains: Vec<(String, Vec<String>)>,
 }
 
+#[cfg(test)]
 impl Built {
     pub fn text(&self) -> String {
         let mut out = format!("table inet {} {{\n", self.table);
@@ -412,6 +414,7 @@ pub(super) fn build(o: &RulesetOptions) -> Built {
         table: Table::new(Family::Inet, o.table.as_str()),
         built: Built {
             batch: Batch::new(),
+            #[cfg(test)]
             table: o.table.clone(),
             sets: Vec::new(),
             chains: Vec::new(),

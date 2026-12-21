@@ -29,17 +29,17 @@ use crate::adapter::outbound::HandlerBuilder;
 use crate::adapter::registry::{OutboundContext, OutboundFactory, OutboundRegistry};
 use crate::adapter::*;
 use crate::common::secret::Secret;
-use crate::protocol::anytls::padding::PaddingScheme;
 use crate::protocol::anytls::session::PaddingCell;
-use crate::session::{Session, SocksAddr};
+use crate::session::{ConnectionState, Session, SocksAddr};
 use crate::transport::idle::{self, Idle};
 use crate::transport::layers::{Blocks, Connector};
 use crate::transport::muxcore::{self, Tuning};
+use crate::transport::tls::KeyingMaterial;
 use crate::transport::uot;
 
 use super::codec::{self, Role, Sail};
 use super::dials::Dials;
-use super::{prelude, stream_header, Status, NETWORK_TCP, NETWORK_UDP};
+use super::{prelude, stream_header, Status, EXPORTER_LABEL, NETWORK_TCP, NETWORK_UDP};
 
 /// The streams one session carries at once; a stream past them opens a new
 /// session. Measured in sail#60's third phase across 1, 8, 32 and 128: 8
@@ -100,6 +100,12 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
     if !connector.tls() {
         return Err(anyhow!("[{}] outbound: tls: sail needs it enabled", tag));
     }
+    if connector.tls_insecure_without_pins() {
+        return Err(anyhow!(
+            "[{}] outbound: tls.insecure: sail refuses insecure TLS without certificate_sha256 or certificate_public_key_sha256",
+            tag
+        ));
+    }
     let options: SailOutboundOptions = ctx.options()?;
     let token =
         super::token(&options.token).map_err(|e| anyhow!("[{}] outbound: token: {}", tag, e))?;
@@ -108,14 +114,20 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         server: SocksAddr::try_from((&server, server_port))?,
         token: Secret(token),
         connector,
-        padding: Arc::new(RwLock::new(Arc::new(PaddingScheme::default_scheme()))),
+        padding: Arc::new(RwLock::new(Arc::new(codec::default_scheme()))),
         // Windows bound what a stream holds: one nobody reads is kept.
         tuning: Tuning::from(&ctx.env.options).parking(),
+        tag: tag.into(),
         label: format!("outbound={}", tag),
+        events: ctx.env.events.clone(),
         sessions: Mutex::new(Vec::new()),
         dials: Arc::new(Dials::new(STREAMS_PER_SESSION, DIAL_TIMEOUT)),
         check: Mutex::new(None),
     });
+    ctx.env.outbound_carriers.register(
+        tag.to_owned(),
+        Arc::downgrade(&client) as Weak<dyn crate::app::outbound::carriers::OutboundCarrierSource>,
+    );
     let stream: AnyOutboundStreamHandler = Arc::new(StreamHandler { client });
     Ok(HandlerBuilder::default()
         .tag(tag.to_owned())
@@ -139,7 +151,9 @@ pub(crate) struct Client {
     /// The scheme the sessions pad with, which the server may replace.
     padding: PaddingCell,
     tuning: Tuning,
+    tag: Arc<str>,
     label: String,
+    events: crate::control::events::EventHub,
     sessions: Mutex<Vec<Pooled>>,
     /// Sessions being dialled, which streams wait for: their lock is taken
     /// before `sessions`' where both are.
@@ -169,10 +183,21 @@ impl Client {
     /// A session with room for another stream, if one is kept.
     fn kept(&self) -> Option<Arc<muxcore::Session>> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions
+        let found = sessions
             .iter()
-            .find(|p| p.session.is_reusable() && p.session.num_streams() < STREAMS_PER_SESSION)
-            .map(|p| p.session.clone())
+            .find(|p| {
+                p.session.is_reusable()
+                    && p.session.num_streams() < STREAMS_PER_SESSION.min(p.session.stream_limit())
+            })
+            .map(|p| p.session.clone());
+        if let Some(ref session) = found {
+            tracing::debug!(
+                event = "sail_outbound_session_reuse",
+                label = %self.label,
+                active_streams = session.num_streams(),
+            );
+        }
+        found
     }
 
     /// A session for one more stream: a kept one with room, or one being
@@ -181,20 +206,64 @@ impl Client {
     async fn session(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
         let client = self.clone();
         let sess = sess.clone();
-        self.dials
+        match self
+            .dials
             .get(
                 || self.kept(),
                 move || async move { client.dial(&sess).await },
             )
             .await
+        {
+            Ok(session) => Ok(session),
+            Err(e) => {
+                if e.kind() == io::ErrorKind::TimedOut
+                    && e.to_string().starts_with("sail: no session in ")
+                {
+                    self.events.carrier_degraded(
+                        &self.tag,
+                        crate::control::events::DegradeSignal::DialTimeout,
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// A new session, kept for the streams after this one.
     async fn dial(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
+        let started = std::time::Instant::now();
         let mut sess = sess.clone();
         sess.destination = self.server.clone();
         sess.forget_sniffed();
-        let mut conn = self.connector.connect(&sess).await?;
+        sess.state = ConnectionState::default();
+        sess.state.get::<KeyingMaterial>().request(EXPORTER_LABEL);
+        let mut conn = match self.connector.connect(&sess).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                let cause = if e.kind() == io::ErrorKind::TimedOut {
+                    self.events.carrier_degraded(
+                        &self.tag,
+                        crate::control::events::DegradeSignal::DialTimeout,
+                    );
+                    "timeout"
+                } else {
+                    "reset"
+                };
+                tracing::info!(
+                    event = "sail_outbound_dial",
+                    label = %self.label,
+                    outcome = cause,
+                    dial_ms = started.elapsed().as_millis() as u64,
+                    detail = %e,
+                );
+                return Err(e);
+            }
+        };
+        let exporter = sess
+            .state
+            .get::<KeyingMaterial>()
+            .get(EXPORTER_LABEL)
+            .ok_or_else(|| io::Error::other("sail: missing TLS keying material"))?;
         let scheme = self
             .padding
             .read()
@@ -202,17 +271,36 @@ impl Client {
             .unwrap_or_else(|e| e.into_inner().clone());
         // The prelude goes out with the stream's first frames: nothing
         // waits for the server.
-        conn.write_all(&prelude(
-            &self.token,
-            &codec::digest(&scheme),
-            scheme.auth_padding(),
-        ))
-        .await?;
+        if let Err(e) = conn
+            .write_all(&prelude(
+                &self.token,
+                &exporter,
+                &codec::digest(&scheme),
+                scheme.auth_padding(),
+            ))
+            .await
+        {
+            tracing::info!(
+                event = "sail_outbound_dial",
+                label = %self.label,
+                outcome = "reset",
+                dial_ms = started.elapsed().as_millis() as u64,
+                detail = %e,
+            );
+            return Err(e);
+        }
+        tracing::info!(
+            event = "sail_outbound_dial",
+            label = %self.label,
+            outcome = "ok",
+            dial_ms = started.elapsed().as_millis() as u64,
+        );
         let codec = Arc::new(Sail {
             role: Role::Client(self.padding.clone()),
         });
         let (session, _) =
             muxcore::Session::new(conn, codec, false, self.tuning, self.label.as_str());
+        session.set_degrade_reporter(self.tag.clone(), self.events.clone());
         let session = Arc::new(session);
         let mut check = self.check.lock().unwrap_or_else(|e| e.into_inner());
         if check.is_none() && !self.tuning.idle_timeout.is_zero() {
@@ -249,20 +337,66 @@ impl Client {
             None => NETWORK_TCP,
         };
         let header = stream_header(network, &sess.destination)?;
-        let mut stream = if sess.new_conn_once {
-            self.dial(sess).await?.open().await?
+        let stream = if sess.new_conn_once {
+            let mut stream = self.dial(sess).await?.open().await?;
+            stream.write_all(&header).await?;
+            stream
         } else {
-            match self.session(sess).await?.open().await {
+            let first = match self.session(sess).await?.open().await {
+                Ok(mut stream) => match stream.write_all(&header).await {
+                    Ok(()) => Ok(stream),
+                    Err(e) if muxcore::is_unprocessed(&e) => Err(e),
+                    Err(e) => return Err(e),
+                },
+                Err(e) => Err(e),
+            };
+            match first {
                 Ok(stream) => stream,
-                // Gone since it was found or dialled: another.
-                Err(_) => self.session(sess).await?.open().await?,
+                // Gone since it was found or dialled, or the server sent
+                // GOAWAY before processing this stream: open on another.
+                Err(_) => {
+                    let mut stream = self.session(sess).await?.open().await?;
+                    stream.write_all(&header).await?;
+                    stream
+                }
             }
         };
-        stream.write_all(&header).await?;
         Ok(ClientStream {
             inner: stream,
             status: false,
         })
+    }
+}
+
+impl crate::app::outbound::carriers::OutboundCarrierSource for Client {
+    fn snapshot_carriers(
+        &self,
+        out: &mut Vec<crate::app::outbound::carriers::OutboundCarrierInfo>,
+    ) {
+        let sessions: Vec<Arc<muxcore::Session>> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.retain(|p| !p.session.is_closed());
+            sessions.iter().map(|p| p.session.clone()).collect()
+        };
+        for session in sessions {
+            let Some(snap) = session.snapshot() else {
+                continue;
+            };
+            out.push(crate::app::outbound::carriers::OutboundCarrierInfo {
+                outbound: self.tag.to_string(),
+                protocol: "sail",
+                age: snap.age,
+                streams: snap.streams,
+                idle_for: snap.idle_for,
+                last_recv_ago: snap.last_recv_ago,
+                srtt: snap.srtt,
+                min_rtt: snap.min_rtt,
+                ping_unanswered_for: snap.ping_unanswered_for,
+                queued_send_bytes: snap.queued_send_bytes,
+                blocked_writers: snap.blocked_writers,
+                received_total: snap.received_total,
+            });
+        }
     }
 }
 
@@ -333,5 +467,63 @@ impl AsyncWrite for ClientStream {
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+    fn random_token() -> String {
+        let bytes: [u8; 32] = rand::random();
+        URL_SAFE_NO_PAD.encode(bytes)
+    }
+
+    #[test]
+    fn insecure_tls_without_pins_is_refused() {
+        let token = random_token();
+        let build_one = |tls: serde_json::Value| {
+            let outbound: crate::config::Outbound = serde_json::from_value(serde_json::json!({
+                "type": "sail",
+                "tag": "sail-out",
+                "server": "127.0.0.1",
+                "server_port": 443,
+                "token": token,
+                "tls": tls
+            }))
+            .unwrap();
+            let dial = crate::net::DialDefaults::default();
+            let env = crate::runtime::RuntimeEnv::default();
+            let dns = crate::app::dns::DnsClient::new(
+                &crate::config::Dns::default(),
+                Arc::new(dial.clone()),
+                &env,
+            )
+            .unwrap()
+            .into_shared();
+            crate::app::outbound::manager::OutboundManager::new(&[outbound], &dial, &env, dns)
+                .map(|_| ())
+        };
+
+        // insecure: true with no pins must fail.
+        let err = build_one(serde_json::json!({
+            "enabled": true,
+            "server_name": "localhost",
+            "insecure": true
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("insecure"), "{}", err);
+
+        // insecure: true with a certificate_sha256 pin is accepted.
+        let pin = base64::engine::general_purpose::STANDARD.encode(rand::random::<[u8; 32]>());
+        let ok = build_one(serde_json::json!({
+            "enabled": true,
+            "server_name": "localhost",
+            "insecure": true,
+            "certificate_sha256": [pin]
+        }));
+        assert!(ok.is_ok(), "pinned TLS should succeed: {:?}", ok.err());
     }
 }

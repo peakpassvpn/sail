@@ -33,7 +33,13 @@ pub(crate) mod tun;
 #[cfg(feature = "inbound-tun")]
 pub use tun::{PreparedTun, TunPacketFlow, TunPacketReceiver, TunPacketSender, TunState};
 
+pub use crate::app::inbound::carriers::{CarrierInfo, RetireIdle, RetireReport};
+pub use crate::app::inbound::observer::{
+    HandshakeOutcome, InboundHandshakeEvent, InboundTcpObserver, InboundTcpSample, SampleKind,
+    SamplePolicy,
+};
 pub use crate::app::inbound::AdmissionInfo;
+pub use crate::app::outbound::carriers::OutboundCarrierInfo;
 pub use crate::control::context::RecordContext;
 pub use crate::control::records::{ConnectionRecordsInfo, RecordEnvelope, RecordStream};
 pub use crate::control::{
@@ -60,10 +66,11 @@ pub use kinds::{
 };
 pub use logs::{LogBatch, LogFilter, LogLine};
 pub use network::{
-    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DialFailure, DialStage,
-    DnsExchange, DnsOutcome, DnsSource, DomainSource, End, Event, GroupSwitch, Interface, Kinds,
-    NetworkChangeKind, NetworkChangeReason, NetworkEvent, NetworkKind, NetworkState, Outcome,
-    RecordKind, RouteAction, RoutedConnection, SwitchReason, TunName, UserEvent,
+    AdmissionChange, AdmissionLevel, ClosedBy, ConnectionRecord, DegradeSignal, DialFailure,
+    DialStage, DnsExchange, DnsOutcome, DnsSource, DomainSource, End, Event, GroupSwitch,
+    Interface, Kinds, NetworkChangeKind, NetworkChangeReason, NetworkEvent, NetworkKind,
+    NetworkState, Outcome, RecordKind, RouteAction, RoutedConnection, SwitchReason, TunName,
+    UserEvent,
 };
 #[cfg(feature = "rule-set")]
 pub use rule_set::{MatchInput, RuleSet, RuleSetFormat};
@@ -134,8 +141,12 @@ pub struct Options {
     platform: Option<Arc<dyn Platform>>,
     log_lines: usize,
     threads: Option<Threads>,
+    stack_size: Option<usize>,
     runtime: Runtime,
     clash_modes: bool,
+    signals: bool,
+    #[cfg(feature = "auto-reload")]
+    auto_reload: bool,
     log: Option<Arc<crate::app::logger::InstanceLog>>,
     stop_within: Option<Duration>,
     connection_records: Option<usize>,
@@ -143,6 +154,7 @@ pub struct Options {
     lossless_records: Option<usize>,
     kinds: kinds::HostKinds,
     admission: crate::app::inbound::admission::HostHooks,
+    inbound_tcp_observer: Option<Arc<dyn InboundTcpObserver>>,
 }
 
 impl Options {
@@ -315,6 +327,16 @@ impl Options {
         Ok(self)
     }
 
+    /// Tells `observer` of the TCP connections the instance's inbounds
+    /// accept: how each handshake ended, and samples of the kernel's
+    /// `TCP_INFO` while they carry data (Linux and Android). It is the
+    /// instance's for all its runs and reloads (docs/embed.md, Inbound TCP
+    /// observer). Without one, nothing is measured.
+    pub fn inbound_tcp_observer(mut self, observer: Arc<dyn InboundTcpObserver>) -> Self {
+        self.inbound_tcp_observer = Some(observer);
+        self
+    }
+
     /// Whether the modes the rules name are there without a Clash API, as
     /// libbox's apps have them.
     pub fn clash_modes(mut self, on: bool) -> Self {
@@ -327,6 +349,30 @@ impl Options {
     #[doc(hidden)]
     pub fn log(mut self, log: Arc<crate::app::logger::InstanceLog>) -> Self {
         self.log = Some(log);
+        self
+    }
+
+    /// Worker stack size when threads follow the profile (`Threads::Auto`
+    /// or `ProfileThreads::Workers`); `STACK_SIZE` when unset.
+    #[doc(hidden)]
+    pub fn stack_size(mut self, stack_size: usize) -> Self {
+        self.stack_size = Some(stack_size);
+        self
+    }
+
+    /// Gives the standalone CLI's signals (SIGINT, SIGTERM, SIGHUP) and
+    /// process-wide logger filter ownership to the instance.
+    #[doc(hidden)]
+    pub fn signals(mut self, on: bool) -> Self {
+        self.signals = on;
+        self
+    }
+
+    /// Watches the configuration file when started from one.
+    #[cfg(feature = "auto-reload")]
+    #[doc(hidden)]
+    pub fn auto_reload(mut self, on: bool) -> Self {
+        self.auto_reload = on;
         self
     }
 }
@@ -685,6 +731,35 @@ impl Instance {
         Ok(self.manager()?.inbound_users(tag)?)
     }
 
+    /// Live inbound multiplexed carriers (AnyTLS, Sail/1) for `inbound_tag`.
+    pub fn carriers(&self, inbound_tag: &str) -> Result<Vec<CarrierInfo>, Error> {
+        Ok(self.manager()?.env.inbound_carriers.list(inbound_tag))
+    }
+
+    /// Gently retires up to `opts.max` idle inbound multiplexed carriers of
+    /// `inbound_tag` that satisfy `opts.min_age` and `opts.min_idle`, oldest
+    /// first. Carriers with active streams are never interrupted.
+    pub fn retire_idle_carriers(
+        &self,
+        inbound_tag: &str,
+        opts: RetireIdle,
+    ) -> Result<RetireReport, Error> {
+        Ok(self
+            .manager()?
+            .env
+            .inbound_carriers
+            .retire_idle(inbound_tag, opts))
+    }
+
+    /// Live outbound multiplexed carriers across all AnyTLS and Sail/1
+    /// outbound pools, or for `outbound_tag` alone when given.
+    pub fn outbound_carriers(
+        &self,
+        outbound_tag: Option<&str>,
+    ) -> Result<Vec<OutboundCarrierInfo>, Error> {
+        Ok(self.manager()?.env.outbound_carriers.list(outbound_tag))
+    }
+
     /// Adds a user, as the inbound's `users` entries are, to the inbound
     /// `tag`, without a reload.
     pub async fn add_inbound_user(&self, tag: &str, user: serde_json::Value) -> Result<(), Error> {
@@ -705,6 +780,21 @@ impl Instance {
         Ok(self
             .with_manager(move |m| {
                 Box::pin(async move { m.replace_inbound_user(&tag, &name, user).await })
+            })
+            .await??)
+    }
+
+    /// Replaces the whole `users` list of the inbound `tag` atomically in a
+    /// single resource update, without rebinding its socket.
+    pub async fn replace_inbound_users(
+        &self,
+        tag: &str,
+        users: Vec<serde_json::Value>,
+    ) -> Result<(), Error> {
+        let tag = tag.to_string();
+        Ok(self
+            .with_manager(move |m| {
+                Box::pin(async move { m.replace_inbound_users(&tag, users).await })
             })
             .await??)
     }
@@ -749,8 +839,7 @@ impl Instance {
     /// Tells it the host's network, as JSON (sail's network state), which
     /// it then goes by instead of its own detection.
     pub fn set_network_state(&self, json: &str) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::set_network_state(self.id(), json)?)
+        Ok(self.manager()?.set_network_state(json)?)
     }
 
     /// Tells it the system goes to sleep, as libbox's `Pause`: timed
@@ -758,8 +847,8 @@ impl Instance {
     /// From the first call on, the host's word on sleeps replaces sail's
     /// own detection of them for this run.
     pub fn sleep(&self) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::host_sleep(self.id(), true)?)
+        self.manager()?.host_sleep(true);
+        Ok(())
     }
 
     /// Limits the user `name` by `limits` from now on, without a reload,
@@ -837,8 +926,8 @@ impl Instance {
     /// use stay either way; a change of network across the sleep is seen
     /// as any change is. Nothing without a `sleep` before it.
     pub fn wake(&self) -> Result<(), Error> {
-        self.manager()?;
-        Ok(crate::host_sleep(self.id(), false)?)
+        self.manager()?.host_sleep(false);
+        Ok(())
     }
 
     /// Tells its TUN inbound that the host's network changed, with the new

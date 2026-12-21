@@ -393,7 +393,7 @@ dependencies = [
 [[package]]
 name = "btls"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bitflags 2.13.2",
  "btls-sys",
@@ -405,7 +405,7 @@ dependencies = [
 [[package]]
 name = "btls-sys"
 version = "0.5.6"
-source = "git+https://github.com/peakpassvpn/btls.git?rev=fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5#fd5a6885388bb3a05ef4ec14ae1a920a31f0f8b5"
+source = "git+https://github.com/peakpassvpn/btls.git?rev=f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52#f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52"
 dependencies = [
  "bindgen 0.73.2",
  "cmake",
@@ -1716,15 +1716,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
-name = "memmap2"
-version = "0.9.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d1219ed1b7f229ee7104d281dd01d6802fe28bb6e95d292942c4daacdeb798c0"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "memoffset"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2625,7 +2616,7 @@ checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
 
 [[package]]
 name = "sail"
-version = "0.24.0"
+version = "0.26.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -2643,7 +2634,6 @@ dependencies = [
  "btls",
  "btls-sys",
  "bytes",
- "cc",
  "chacha20poly1305",
  "cidr",
  "crc32fast",
@@ -2669,7 +2659,6 @@ dependencies = [
  "maxminddb",
  "md-5",
  "memchr",
- "memmap2",
  "miniz_oxide",
  "notify",
  "parking_lot",
@@ -2720,7 +2709,7 @@ dependencies = [
 
 [[package]]
 name = "sail-cli"
-version = "0.24.0"
+version = "0.26.1"
 dependencies = [
  "argh",
  "libc",
@@ -2733,7 +2722,7 @@ dependencies = [
 
 [[package]]
 name = "sail-ffi"
-version = "0.24.0"
+version = "0.26.1"
 dependencies = [
  "anyhow",
  "bindgen 0.72.1",

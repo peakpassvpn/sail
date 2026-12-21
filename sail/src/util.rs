@@ -1,5 +1,4 @@
-pub mod rfc3339;
-use std::collections::HashMap;
+pub(crate) mod rfc3339;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::str::FromStr;
 use std::time::Duration;
@@ -101,38 +100,6 @@ use crate::{
     session::*,
 };
 
-// The flat entry point the CLI and FFI call with their own flags.
-#[allow(clippy::too_many_arguments)]
-pub fn run_with_options(
-    rt_id: crate::RuntimeId,
-    config_path: String,
-    #[cfg(feature = "auto-reload")] auto_reload: bool,
-    multi_thread: bool,
-    auto_threads: bool,
-    threads: usize,
-    stack_size: usize,
-    runtime: crate::runtime::RuntimeOptions,
-    host: crate::runtime::Host,
-) -> Result<(), crate::Error> {
-    let runtime_opt = if !multi_thread {
-        crate::RuntimeOption::SingleThread
-    } else if auto_threads {
-        crate::RuntimeOption::MultiThreadAuto(stack_size)
-    } else {
-        crate::RuntimeOption::MultiThread(threads, stack_size)
-    };
-    let opts = crate::StartOptions {
-        config: crate::Config::File(config_path),
-        #[cfg(feature = "auto-reload")]
-        auto_reload,
-        runtime_opt,
-        runtime,
-        host,
-        signals: true,
-    };
-    crate::start(rt_id, opts)
-}
-
 async fn test_tcp_outbound(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -191,6 +158,7 @@ async fn test_udp_outbound(
     Ok(tokio::time::Instant::now().duration_since(start))
 }
 
+#[cfg(all(test, feature = "outbound-redirect"))]
 async fn test_healthcheck_tcp(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -198,6 +166,7 @@ async fn test_healthcheck_tcp(
     crate::app::healthcheck::tcp(dns_client, handler).await
 }
 
+#[cfg(all(test, feature = "outbound-redirect"))]
 async fn test_healthcheck_udp(
     dns_client: SyncDnsClient,
     handler: AnyOutboundHandler,
@@ -241,54 +210,6 @@ pub async fn test_outbound(
     Ok((tcp_res, udp_res))
 }
 
-pub async fn test_outbounds(
-    config: &Config,
-    to: Option<Duration>,
-    concurrency: usize,
-    env: &crate::runtime::RuntimeEnv,
-) -> Result<HashMap<String, (Result<Duration>, Result<Duration>)>> {
-    let to = to.unwrap_or(Duration::from_secs(4));
-    let dial_defaults = crate::dial_defaults(config, env)?;
-    let dns_client = DnsClient::new(&config.dns, dial_defaults.clone(), env)?.into_shared();
-    let outbound_manager =
-        OutboundManager::new(&config.outbounds, &dial_defaults, env, dns_client.clone())?;
-
-    let mut tasks = Vec::new();
-    for handler in outbound_manager.handlers() {
-        let tag = handler.tag().clone();
-        let handler = handler.clone();
-        let dns_client = dns_client.clone();
-        tasks.push(async move {
-            let (tcp_res, udp_res) = futures::future::join(
-                timeout(to, test_tcp_outbound(dns_client.clone(), handler.clone())),
-                timeout(to, test_udp_outbound(dns_client, handler)),
-            )
-            .await;
-            let tcp_res = match tcp_res {
-                Ok(res) => res,
-                Err(_) => Err(anyhow!("timeout")),
-            };
-            let udp_res = match udp_res {
-                Ok(res) => res,
-                Err(_) => Err(anyhow!("timeout")),
-            };
-            (tag, (tcp_res, udp_res))
-        });
-    }
-
-    use futures::StreamExt;
-    let results = futures::stream::iter(tasks)
-        .buffer_unordered(concurrency)
-        .collect::<Vec<_>>()
-        .await;
-
-    let mut map = HashMap::new();
-    for (tag, res) in results {
-        map.insert(tag, res);
-    }
-    Ok(map)
-}
-
 pub async fn stream_outbounds_tests(
     config: &Config,
     to: Option<Duration>,
@@ -328,7 +249,8 @@ pub async fn stream_outbounds_tests(
     Ok(futures::stream::iter(tasks).buffer_unordered(concurrency))
 }
 
-pub async fn health_check_outbound(
+#[cfg(all(test, feature = "outbound-redirect"))]
+pub(crate) async fn health_check_outbound(
     tag: &str,
     config: &Config,
     to: Option<Duration>,

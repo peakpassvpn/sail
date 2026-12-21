@@ -1,5 +1,6 @@
 #[doc(hidden)]
 pub mod admission;
+pub(crate) mod carriers;
 #[cfg(feature = "inbound-tun")]
 pub(crate) mod dynamic_tun;
 #[cfg(feature = "auto-reload")]
@@ -9,6 +10,7 @@ pub use admission::AdmissionInfo;
 mod magic;
 pub use handshakes::HandshakePlace;
 pub mod network_listener;
+pub(crate) mod observer;
 mod resource;
 
 #[cfg(feature = "inbound-tun")]

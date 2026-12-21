@@ -80,7 +80,180 @@ pub mod stats;
 #[cfg(any(feature = "mux", feature = "muxcore"))]
 pub mod yamux;
 
+#[allow(unused_imports)]
+pub(crate) use session::{CloseIfIdle, SessionRef, SessionSnapshot};
 pub use session::{Session, Stream, MAX_STREAMS, MAX_UNACKED};
+
+/// Default per-user cap on unread inbox bytes across a user's sessions
+/// (16 MiB) and on parked stream window bytes (4 MiB).
+pub const DEFAULT_USER_INBOX_CAP: u64 = 16 << 20;
+pub const DEFAULT_USER_PARKED_CAP: u64 = 4 << 20;
+
+/// Per-user caps on buffered inbox bytes and parked stream window bytes,
+/// shared across all sessions of one user so a single user cannot exhaust
+/// the global transfer budget or memory.
+#[derive(Debug)]
+pub struct UserBudget {
+    max_inbox: u64,
+    max_parked: u64,
+    inbox: portable_atomic::AtomicU64,
+    parked: portable_atomic::AtomicU64,
+}
+
+impl UserBudget {
+    pub fn new(max_inbox: u64, max_parked: u64) -> Self {
+        UserBudget {
+            max_inbox,
+            max_parked,
+            inbox: portable_atomic::AtomicU64::new(0),
+            parked: portable_atomic::AtomicU64::new(0),
+        }
+    }
+
+    pub fn try_add_inbox(&self, bytes: u64) -> bool {
+        try_add_capped(&self.inbox, bytes, self.max_inbox)
+    }
+
+    pub fn release_inbox(&self, bytes: u64) {
+        release_capped(&self.inbox, bytes);
+    }
+
+    pub fn try_add_parked(&self, bytes: u64) -> bool {
+        try_add_capped(&self.parked, bytes, self.max_parked)
+    }
+
+    pub fn release_parked(&self, bytes: u64) {
+        release_capped(&self.parked, bytes);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn inbox_held(&self) -> u64 {
+        self.inbox.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn parked_held(&self) -> u64 {
+        self.parked.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
+impl Default for UserBudget {
+    fn default() -> Self {
+        Self::new(DEFAULT_USER_INBOX_CAP, DEFAULT_USER_PARKED_CAP)
+    }
+}
+
+fn try_add_capped(counter: &portable_atomic::AtomicU64, delta: u64, cap: u64) -> bool {
+    if delta == 0 {
+        return true;
+    }
+    let mut cur = counter.load(std::sync::atomic::Ordering::Acquire);
+    loop {
+        let Some(next) = cur.checked_add(delta) else {
+            return false;
+        };
+        if next > cap {
+            return false;
+        }
+        match counter.compare_exchange_weak(
+            cur,
+            next,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => cur = actual,
+        }
+    }
+}
+
+fn release_capped(counter: &portable_atomic::AtomicU64, delta: u64) {
+    if delta == 0 {
+        return;
+    }
+    let _ = counter.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |cur| Some(cur.saturating_sub(delta)),
+    );
+}
+
+/// Why a session is closed, or why streams past a point are not taken,
+/// as a protocol that says so tells its peer (Sail/1's ALERT and GOAWAY).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Alert {
+    Normal = 0,
+    Protocol = 1,
+    FlowControl = 2,
+    StreamLimit = 3,
+    ShuttingDown = 4,
+    Internal = 5,
+}
+
+impl Alert {
+    /// What a code a peer sent means.
+    pub fn describe(code: u8) -> &'static str {
+        match code {
+            0 => "normal",
+            1 => "protocol error",
+            2 => "flow-control error",
+            3 => "stream limit",
+            4 => "shutting down",
+            5 => "internal error",
+            _ => "unknown reason",
+        }
+    }
+}
+
+/// The peer broke its protocol: carried in an `io::Error`, so that a
+/// session whose protocol tells its peer why it closes says which
+/// (`Codec::alert`).
+#[derive(Debug)]
+pub struct Violation {
+    pub alert: Alert,
+    pub why: String,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+impl std::error::Error for Violation {}
+
+/// An error for the peer's violation `alert`, saying `why`.
+pub fn violation(alert: Alert, why: impl Into<String>) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        Violation {
+            alert,
+            why: why.into(),
+        },
+    )
+}
+
+/// A stream the peer never processed, as its GOAWAY says: what was sent
+/// on it may be sent again, on another session.
+#[derive(Debug)]
+pub struct Unprocessed(pub String);
+
+impl std::fmt::Display for Unprocessed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Unprocessed {}
+
+/// Whether `e` is a stream's that the peer never processed.
+pub fn is_unprocessed(e: &io::Error) -> bool {
+    e.get_ref()
+        .is_some_and(|inner| inner.downcast_ref::<Unprocessed>().is_some())
+}
 
 /// The window every stream starts with, where there are windows.
 pub const INITIAL_WINDOW: u32 = 256 << 10;
@@ -115,6 +288,9 @@ pub struct Tuning {
     /// fails. Parked streams keep a session open for as long as they last,
     /// so something else has to notice a peer that is gone.
     pub ping_timeout: Option<Duration>,
+    /// Maximum duration a stalled stream may remain parked before it is
+    /// reset and its window budget released.
+    pub max_park_duration: Option<Duration>,
 }
 
 impl Default for Tuning {
@@ -141,6 +317,7 @@ impl From<&crate::runtime::options::RuntimeOptions> for Tuning {
             idle_timeout: options.profile.carrier_idle_timeout(),
             park_stalled: false,
             ping_timeout: None,
+            max_park_duration: None,
         }
     }
 }
@@ -149,6 +326,9 @@ impl From<&crate::runtime::options::RuntimeOptions> for Tuning {
 /// well past the round trips of a loaded mobile link, short of the
 /// minutes a TCP connection to a vanished peer takes to fail.
 pub const PING_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum duration a stalled stream may remain parked before being reset.
+pub const MAX_PARK_DURATION: Duration = Duration::from_secs(300);
 
 impl Tuning {
     /// This tuning, for a protocol whose windows bound what each stream
@@ -160,6 +340,7 @@ impl Tuning {
         Tuning {
             park_stalled: true,
             ping_timeout: Some(PING_TIMEOUT),
+            max_park_duration: Some(MAX_PARK_DURATION),
             ..self
         }
     }
@@ -217,6 +398,13 @@ pub enum Event {
     Pong(u32),
     /// The peer takes no more streams.
     GoAway,
+    /// The peer takes no stream above this id: those this end opened
+    /// above it, it never processed.
+    GoAwayAfter(u32),
+    /// The peer's settings, whose arrival confirms that it authenticated
+    /// this end (Sail/1's SETTINGS): the most streams it takes at once, if
+    /// it says.
+    Settings { max_streams: Option<u32> },
     /// The peer failed to open a stream this end opened, and says why.
     Refused(u32, String),
     /// A frame the protocol answers with, sent ahead of stream data.
@@ -268,6 +456,37 @@ pub trait Codec: Send + Sync + 'static {
     fn ping(&self, _ack: bool, _opaque: u32) -> Option<Bytes> {
         None
     }
+    /// What this end sends first, ahead of anything else, if the protocol
+    /// has it.
+    fn preface(&self) -> Option<Bytes> {
+        None
+    }
+    /// Tells the peer why the session is about to be closed, if the
+    /// protocol can.
+    fn alert(&self, _alert: Alert, _text: &str) -> Option<Bytes> {
+        None
+    }
+    /// Tells the peer that no stream above `last_id` is taken, if the
+    /// protocol can.
+    fn go_away(&self, _last_id: u32, _alert: Alert) -> Option<Bytes> {
+        None
+    }
+    /// The most streams a server takes from its peer at once.
+    fn max_streams(&self) -> usize {
+        MAX_STREAMS
+    }
+    /// Whether the protocol holds the peer to its stream ids increasing,
+    /// a stream opened at or below the last one being a violation, and to
+    /// sending nothing on a stream after its FIN, which resets the stream.
+    fn strict_streams(&self) -> bool {
+        false
+    }
+    /// Whether a client's session is known to be authenticated only once
+    /// the peer's settings come (`Event::Settings`): one that ends before
+    /// says so.
+    fn confirms(&self) -> bool {
+        false
+    }
 
     /// Reads frames, for a server or a client.
     fn decoder(&self, server: bool) -> Box<dyn Decoder>;
@@ -282,6 +501,10 @@ pub trait Shaper: Send {
     /// Whether writes are still shaped. While they are, each frame, or run
     /// of frames queued at once, is a write of its own.
     fn active(&mut self) -> bool;
+    /// Called before queued stream frames are taken when a new stream opens
+    /// on an established session (idle or busy) so the shaper can pad its
+    /// opening writes without disrupting steady-state bulk transfers.
+    fn on_stream_open(&mut self) {}
     /// The records one write is made of, each written and flushed on its
     /// own.
     fn shape(&mut self, write: BytesMut) -> Vec<BytesMut>;
@@ -330,11 +553,6 @@ impl Framing {
     /// Skips the next `len` bytes.
     pub fn skip(&mut self, len: usize) {
         self.skip += len;
-    }
-
-    /// Whether a header is to be read next.
-    pub fn at_header(&self) -> bool {
-        self.before.is_empty() && self.data.is_none() && self.skip == 0
     }
 
     /// What is left of the frame being read, if it is not done: `Some(None)`
