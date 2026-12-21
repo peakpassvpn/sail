@@ -801,6 +801,14 @@ impl Dispatcher {
             }
             Err(e) => {
                 debug!("transfer dst={} out={} err={}", destination, path, e);
+                self.env
+                    .events
+                    .dial_failed(crate::control::events::DialFailure::new(
+                        path.to_string(),
+                        crate::app::logger::destination(&destination).to_string(),
+                        e.kind(),
+                        crate::control::events::DialStage::Transfer,
+                    ));
                 if let Some(listed) = &listed {
                     listed.ended(match net::relay::is_write_stall(&e) {
                         true => crate::control::events::End::WriteStall,
@@ -1111,19 +1119,6 @@ impl Dispatcher {
         }
     }
 
-    pub async fn dispatch_stream_outbound(&self, mut sess: Session) -> io::Result<AnyStream> {
-        match self.route(&mut sess, &mut NoSniffer).await? {
-            Routed::Outbound(outbound) => {
-                self.find_dial_domain(&mut sess).await;
-                self.stream_through(outbound.as_deref(), sess).await
-            }
-            Routed::HijackDns | Routed::Drop => Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "not routed to an outbound",
-            )),
-        }
-    }
-
     /// The outbound the rules pick for `sess`, which is not dialled: for
     /// a DNS server that respects the rules; `None` when every rule and
     /// `final` passed it on, and it goes direct. An error when they pick
@@ -1333,33 +1328,6 @@ impl Dispatcher {
             let (d, counter) = self.stat_manager.stat_outbound_datagram_id(d, sess);
             (d, counter.id)
         }))
-    }
-
-    /// Datagrams to where the rules send the UDP session `sess`, which
-    /// `sniffer` reads the first datagrams of for a `sniff` rule, and how
-    /// long the session lasts idle when a rule says.
-    pub async fn dispatch_datagram(
-        &self,
-        sess: Session,
-        sniffer: &mut dyn Sniffer,
-    ) -> io::Result<DispatchedDatagram> {
-        self.dispatch_datagram_tracked(
-            sess,
-            sniffer,
-            super::router::hijack_dns::PendingAnswers::default(),
-        )
-        .await
-        .map(|(dispatched, _pending)| dispatched)
-    }
-
-    pub(crate) async fn dispatch_datagram_tracked(
-        &self,
-        sess: Session,
-        sniffer: &mut dyn Sniffer,
-        pending: super::router::hijack_dns::PendingAnswers,
-    ) -> io::Result<TrackedDatagram> {
-        self.dispatch_datagram_for_nat(sess, sniffer, pending, None)
-            .await
     }
 
     pub(crate) async fn dispatch_datagram_for_nat(
@@ -1993,14 +1961,6 @@ impl Dispatcher {
             tag, &sess.source, &sess.destination
         );
         Ok(Routed::Outbound(Some(tag)))
-    }
-
-    pub async fn is_direct_outbound(&self, tag: &str) -> bool {
-        if let Some(h) = self.outbound_manager.load().get(tag) {
-            h.is_direct()
-        } else {
-            false
-        }
     }
 }
 

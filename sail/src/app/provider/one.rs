@@ -893,6 +893,33 @@ mod tests {
     }
 
     #[test]
+    fn provider_cache_without_a_digest_stays_readable_but_is_due() {
+        let env = cache_env("missing-digest");
+        let config = config(serde_json::json!({
+            "type": "remote", "tag": "s", "url": "https://example.org/list"
+        }));
+        let provider = load(&config, &env, None);
+        write_cache(&provider, "cached");
+        // Before body digests were recorded, a successful download left
+        // an ETag and a timestamp, but neither can be tied to these bytes.
+        let path = meta_path(cache_path(&provider));
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("body_sha256");
+        std::fs::write(path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+        let restarted = load(&config, &env, None);
+        let state = restarted.state();
+        assert!(state.loaded);
+        assert_eq!(state.proxies[0].0, "cached");
+        assert!(state.meta.etag.is_none() && state.meta.userinfo.is_none());
+        assert!(state.meta.updated.is_none());
+        drop(state);
+        assert_eq!(restarted.due_in(SystemTime::now()), Some(Duration::ZERO));
+        std::fs::remove_dir_all(env.host.cache_dir.unwrap()).unwrap();
+    }
+
+    #[test]
     fn provider_source_caches_are_isolated() {
         let env = cache_env("sources");
         let old_config = config(serde_json::json!({
@@ -930,35 +957,6 @@ mod tests {
         assert_eq!(cached.state().meta.etag.as_deref(), Some("\"new\""));
         let reused = load(&new_config, &env, Some(&cached));
         assert!(Arc::ptr_eq(&cached.members(), &reused.members()));
-        std::fs::remove_dir_all(env.host.cache_dir.unwrap()).unwrap();
-    }
-
-    #[test]
-    fn provider_legacy_cache_without_source_is_deleted() {
-        let env = cache_env("legacy");
-        let path = env.host.cache_dir.as_ref().unwrap().join("provider/s");
-        write_atomically(
-            &path,
-            b"proxies:\n  - {name: old, type: socks5, server: a.example, port: 1080}\n",
-        )
-        .unwrap();
-        let meta = Meta {
-            body_sha256: None,
-            etag: Some("\"old\"".into()),
-            updated: Some(SystemTime::now()),
-            userinfo: Some("upload=1; download=2; total=100".into()),
-        };
-        write_atomically(&meta_path(&path), &serde_json::to_vec(&meta).unwrap()).unwrap();
-        let config = config(serde_json::json!({
-            "type": "remote", "tag": "s", "url": "https://example.com/new"
-        }));
-        let provider = load(&config, &env, None);
-        assert!(!provider.is_loaded());
-        assert!(!path.exists());
-        assert!(!meta_path(&path).exists());
-        assert!(provider.state().meta.etag.is_none());
-        assert!(provider.state().meta.userinfo.is_none());
-        assert_eq!(provider.due_in(SystemTime::now()), Some(Duration::ZERO));
         std::fs::remove_dir_all(env.host.cache_dir.unwrap()).unwrap();
     }
 

@@ -37,62 +37,32 @@ const IPPROTO_TCP: i32 = 6;
 
 pub const NF_STATUS_SUCCESS: NfStatus = 0;
 
-#[allow(dead_code)]
 #[derive(Debug)]
 enum NfDirection {
-    In,
     Out,
-    Both,
-    Unknown(u8),
 }
 
 impl NfDirection {
     fn value(&self) -> u8 {
         match self {
-            Self::In => 1,
             Self::Out => 2,
-            Self::Both => 3,
-            Self::Unknown(v) => *v,
         }
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug)]
 enum NfFilteringFlag {
-    NfAllow,                     // Allow the activity without filtering transmitted packets
-    NfBlock,                     // Block the activity
-    NfFilter,                    // Filter the transmitted packets
-    NfSuspended,                 // Suspend receives from server and sends from client
-    NfOffline,                   // Emulate establishing a TCP connection with remote server
-    NfIndicateConnectRequests,   // Indicate outgoing connect requests to API
-    NfDisableRedirectProtection, // Disable blocking indicating connect requests for outgoing connections of local proxies
-    NfPendConnectRequest, // Pend outgoing connect request to complete it later using nf_complete(TCP|UDP)ConnectRequest
-    NfFilterAsIpPackets,  // Indicate the traffic as IP packets via ipSend/ipReceive
-    NfReadonly, // Don't block the IP packets and indicate them to ipSend/ipReceive only for monitoring
-    NfControlFlow, // Use the flow limit rules even without NF_FILTER flag
-    NfRedirect, // Redirect the outgoing TCP connections to address specified in redirectTo
-    NfBypassIpPackets, // Bypass the traffic as IP packets, when used with NF_FILTER_AS_IP_PACKETS flag
-    Unknown(u32),
+    Block,                   // Block the activity
+    Filter,                  // Filter the transmitted packets
+    IndicateConnectRequests, // Indicate outgoing connect requests to API
 }
 
 impl NfFilteringFlag {
     fn value(&self) -> u32 {
         match self {
-            Self::NfAllow => 0,
-            Self::NfBlock => 1,
-            Self::NfFilter => 2,
-            Self::NfSuspended => 4,
-            Self::NfOffline => 8,
-            Self::NfIndicateConnectRequests => 16,
-            Self::NfDisableRedirectProtection => 32,
-            Self::NfPendConnectRequest => 64,
-            Self::NfFilterAsIpPackets => 128,
-            Self::NfReadonly => 256,
-            Self::NfControlFlow => 512,
-            Self::NfRedirect => 1024,
-            Self::NfBypassIpPackets => 2048,
-            Self::Unknown(v) => *v,
+            Self::Block => 1,
+            Self::Filter => 2,
+            Self::IndicateConnectRequests => 16,
         }
     }
 }
@@ -103,7 +73,6 @@ type NfInitFn = unsafe extern "C" fn(*const u8, *const NfEventHandler) -> NfStat
 type NfFreeFn = unsafe extern "C" fn();
 type NfAddRuleFn = unsafe extern "C" fn(*const NfRule, i32) -> NfStatus;
 type NfTcpPostReceiveFn = unsafe extern "C" fn(EndpointId, *const u8, i32) -> NfStatus;
-type NfTcpPostSendFn = unsafe extern "C" fn(EndpointId, *const u8, i32) -> NfStatus;
 type NfUdpPostReceiveFn =
     unsafe extern "C" fn(EndpointId, *const u8, *const u8, i32, *mut NfUdpOptions) -> NfStatus;
 type NfUdpPostSendFn =
@@ -125,8 +94,6 @@ struct NfFns {
     free: NfFreeFn,
     add_rule: NfAddRuleFn,
     tcp_post_receive: NfTcpPostReceiveFn,
-    #[allow(dead_code)]
-    tcp_post_send: NfTcpPostSendFn,
     udp_post_receive: NfUdpPostReceiveFn,
     udp_post_send: NfUdpPostSendFn,
     tcp_disable_filtering: NfTcpDisableFilteringFn,
@@ -356,7 +323,7 @@ unsafe extern "C" fn tcpConnectRequest(id: EndpointId, conn_info: *mut NfTcpConn
         if remote_addr.is_ipv6() {
             // Block IPv6.
             addr_of_mut!((*conn_info).filteringFlag)
-                .write_unaligned(NfFilteringFlag::NfBlock.value());
+                .write_unaligned(NfFilteringFlag::Block.value());
             return;
         }
 
@@ -909,7 +876,6 @@ unsafe fn init_nf_fns(nfapi: &str) -> Result<()> {
         free: nf_fn::<NfFreeFn>(&nfapi, b"nf_free\0")?,
         add_rule: nf_fn::<NfAddRuleFn>(&nfapi, b"nf_addRule\0")?,
         tcp_post_receive: nf_fn::<NfTcpPostReceiveFn>(&nfapi, b"nf_tcpPostReceive\0")?,
-        tcp_post_send: nf_fn::<NfTcpPostSendFn>(&nfapi, b"nf_tcpPostSend\0")?,
         udp_post_receive: nf_fn::<NfUdpPostReceiveFn>(&nfapi, b"nf_udpPostReceive\0")?,
         udp_post_send: nf_fn::<NfUdpPostSendFn>(&nfapi, b"nf_udpPostSend\0")?,
         tcp_disable_filtering: nf_fn::<NfTcpDisableFilteringFn>(
@@ -985,7 +951,7 @@ unsafe fn init_nf(
     let rule = NfRule {
         protocol: IPPROTO_TCP,
         direction: NfDirection::Out.value(),
-        filteringFlag: NfFilteringFlag::NfIndicateConnectRequests.value(),
+        filteringFlag: NfFilteringFlag::IndicateConnectRequests.value(),
         ..Default::default()
     };
     // SAFETY: `rule` is a live `NfRule` for the call.
@@ -995,7 +961,7 @@ unsafe fn init_nf(
     }
 
     let rule = NfRule {
-        filteringFlag: NfFilteringFlag::NfFilter.value(),
+        filteringFlag: NfFilteringFlag::Filter.value(),
         ..Default::default()
     };
     // SAFETY: `rule` is a live `NfRule` for the call.

@@ -855,10 +855,10 @@ async fn hung_up(target: &mut TcpStream) -> io::Error {
 }
 
 fn not_ours(what: &str) -> io::Error {
-    io::Error::new(
-        io::ErrorKind::PermissionDenied,
-        format!("reality: {}, relayed to the handshake server", what),
-    )
+    crate::app::inbound::observer::relayed(format!(
+        "reality: {}, relayed to the handshake server",
+        what
+    ))
 }
 
 #[async_trait]
@@ -934,6 +934,7 @@ impl InboundStreamHandler for Handler {
             e = hung_up(&mut target) => return Err(e),
         }
         drop(target);
+        crate::transport::tls::exporter::export_requested(&sess.state, stream.conn().ssl())?;
         Ok(InboundTransport::Stream(Box::new(stream), sess))
     }
 }

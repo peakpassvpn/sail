@@ -111,21 +111,6 @@ impl DatagramSource {
         self.association = association;
         self
     }
-
-    pub fn new_with_process_name(
-        address: SocketAddr,
-        stream_id: Option<StreamId>,
-        process_name: Option<String>,
-    ) -> Self {
-        DatagramSource {
-            address,
-            stream_id,
-            process_name,
-            user: None,
-            association: None,
-            resource_lease: None,
-        }
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -323,6 +308,16 @@ impl ConnectionState {
             .clone()
             .downcast::<T>()
             .expect("the entry of a type holds that type")
+    }
+
+    /// The connection's `T`, if a layer has made it.
+    pub fn find<T: std::any::Any + Send + Sync>(&self) -> Option<std::sync::Arc<T>> {
+        let map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.get(&std::any::TypeId::of::<T>()).cloned().map(|entry| {
+            entry
+                .downcast::<T>()
+                .expect("the entry of a type holds that type")
+        })
     }
 }
 

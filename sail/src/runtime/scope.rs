@@ -274,6 +274,20 @@ impl TaskScope {
 
     /// `current()`'s clock offset, read without cloning the scope: the
     /// time is read per datagram, on every core.
+    #[cfg_attr(
+        not(any(
+            feature = "tls",
+            feature = "inbound-reality",
+            feature = "outbound-reality",
+            feature = "outbound-obfs",
+            feature = "inbound-vmess",
+            feature = "outbound-vmess",
+            feature = "inbound-shadowsocks",
+            feature = "outbound-shadowsocks",
+            test,
+        )),
+        allow(dead_code)
+    )]
     pub(crate) fn current_clock_offset() -> i64 {
         CURRENT
             .try_with(|s| s.clock_offset())
@@ -794,20 +808,6 @@ where
     match class {
         TaskClass::Contained => spawn_child(set, name, fut),
         TaskClass::Essential => spawn_child_essential(set, name, fut),
-    }
-}
-
-/// Spawns `fut` as contained work in `scope`, a scope kept for a spawn
-/// from where none is set (a `Drop`, a stored handle); as `spawn` where it
-/// is none.
-pub fn spawn_in<F>(scope: Option<&TaskScope>, name: &'static str, fut: F) -> JoinHandle<F::Output>
-where
-    F: Future + Send + 'static,
-    F::Output: Send + 'static,
-{
-    match scope {
-        Some(scope) => scope.spawn(name, fut),
-        None => spawn(name, fut),
     }
 }
 

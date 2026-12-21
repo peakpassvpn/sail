@@ -81,6 +81,9 @@ pub struct Host {
     pub kinds: crate::embed::kinds::HostKinds,
     /// The embedding host's own admission checks, run after sail's.
     pub admission_hooks: Option<crate::app::inbound::admission::HostHooksRef>,
+    /// What the embedding host is told of the TCP connections inbounds
+    /// accept: their handshakes and `TCP_INFO` samples.
+    pub inbound_tcp_observer: Option<crate::app::inbound::observer::ObserverRef>,
     /// Whether this run belongs to an `embed::Instance`, whose log level is
     /// scoped to its own `InstanceLog` rather than the process subscriber.
     pub embedded: bool,
@@ -242,6 +245,10 @@ pub struct RuntimeEnv {
     /// memory pressure (`inbound.memory_reserve`), when it is on: the
     /// run's, across its reloads.
     pub admission: Option<Arc<crate::app::inbound::admission::Admission>>,
+    /// Per-instance registry of live inbound muxcore carriers (AnyTLS, Sail/1).
+    pub inbound_carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
+    /// Per-instance registry of live outbound muxcore carrier pools (AnyTLS, Sail/1).
+    pub outbound_carriers: Arc<crate::app::outbound::carriers::OutboundCarriers>,
 }
 
 pub type SyncRuntimeEnv = Arc<RuntimeEnv>;
@@ -395,6 +402,7 @@ impl StartSettings {
                 events: None,
                 kinds: Default::default(),
                 admission_hooks: None,
+                inbound_tcp_observer: None,
                 embedded: false,
                 run_dir: match self.run_dir {
                     None => crate::platform::sweep::RunDir::Default,

@@ -63,7 +63,7 @@ pub(super) fn supported(inbound: &Inbound, kinds: &HostKinds) -> bool {
     }
     matches!(
         inbound.protocol.as_str(),
-        "trojan" | "vless" | "anytls" | "vmess" | "socks" | "http" | "mixed"
+        "trojan" | "vless" | "anytls" | "sail" | "vmess" | "socks" | "http" | "mixed"
     ) && inbound
         .options
         .get("transport")
@@ -522,6 +522,7 @@ mod tests {
                     Arc::default(),
                     std::time::Duration::from_secs(1),
                     None,
+                    Default::default(),
                     Default::default(),
                 ))),
                 None,

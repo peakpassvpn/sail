@@ -32,6 +32,7 @@ pub struct Handler {
     /// Where what fails to authenticate goes; closed without one.
     fallback: Option<Fallback>,
     tuning: Tuning,
+    carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
 }
 
 impl Handler {
@@ -41,6 +42,7 @@ impl Handler {
         handshake_timeout: Duration,
         fallback: Option<Fallback>,
         tuning: Tuning,
+        carriers: Arc<crate::app::inbound::carriers::InboundCarriers>,
     ) -> Self {
         Handler {
             users,
@@ -48,6 +50,7 @@ impl Handler {
             handshake_timeout,
             fallback,
             tuning,
+            carriers,
         }
     }
 }
@@ -82,21 +85,22 @@ impl InboundStreamHandler for Handler {
                 .unwrap_or(Ok(false))?,
             None => reading.await?,
         };
-        let user = match complete {
-            true => self
-                .users
-                .get(&hash)
-                .filter(|user| !crate::user::shut_out(user))
-                .ok_or("anytls: unknown user"),
-            false => Err("anytls: not an AnyTLS request"),
+        let (user, shut_out) = match complete {
+            true => match self.users.get(&hash) {
+                Some(user) if crate::user::shut_out(user) => (Err("anytls: unknown user"), true),
+                Some(user) => (Ok(user), false),
+                None => (Err("anytls: unknown user"), false),
+            },
+            false => (Err("anytls: not an AnyTLS request"), false),
         };
         let user = match user {
             Ok(user) => user,
             Err(why) => {
-                return Err(match &self.fallback {
+                let e = match &self.fallback {
                     Some(fallback) => fallback.relay(&sess, stream, hash[..read].to_vec(), why),
                     None => io::Error::new(io::ErrorKind::PermissionDenied, why),
-                })
+                };
+                return Err(crate::app::inbound::observer::shut_out_if(shut_out, e));
             }
         };
         // The padding after it is a user's to send, and the handshake's
@@ -122,6 +126,13 @@ impl InboundStreamHandler for Handler {
                 }
             })
         });
+        let registered = self.carriers.register(
+            &sess.inbound_tag,
+            "anytls",
+            crate::user::name(&sess.user),
+            sess.source,
+            session.downgrade_core(),
+        );
         // Holds the session only while a stream is being handed out: the
         // `Incoming` keeps it, and each stream its own.
         let weak = Arc::downgrade(&session);
@@ -141,6 +152,7 @@ impl InboundStreamHandler for Handler {
             rx,
             _session: session,
             _carrier: carrier,
+            _registered: registered,
         })))
     }
 }
@@ -191,6 +203,7 @@ struct Incoming {
     /// Kept for as long as streams may come.
     _session: Arc<Session>,
     _carrier: Option<crate::user::Carrier>,
+    _registered: crate::app::inbound::carriers::CarrierGuard,
 }
 
 impl FuturesStream for Incoming {

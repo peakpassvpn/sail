@@ -281,9 +281,7 @@ source-specific body and metadata pair within it. The effective URL (after
 Sub-Store rewriting), format and request headers identify the source.
 After a successful body save, other entries for that tag are removed.
 A replaced source cannot overwrite or remove the current source's cache,
-and other tags are unaffected. Legacy tag-named files are deleted because
-they do not identify a source; the first start downloads again or uses an
-explicit `initial_path`.
+and other tags are unaffected.
 
 **The inbounds.** `reload` returns a `ReloadReport`: each inbound of the
 configuration, in its order, then those it no longer has, with what
@@ -382,8 +380,7 @@ sources cannot overwrite or remove the new source's copy. A changed source
 cannot reuse old nodes, ETags, update times or subscription usage. At reload,
 new sources without a cached copy are fetched before reload returns, using
 the new outbound manager (including newly added download detours). A failed
-download leaves the provider empty until an update succeeds. Legacy tag-named
-files are deleted.
+download leaves the provider empty until an update succeeds.
 
 ## A snapshot, then what follows
 
@@ -709,6 +706,15 @@ started: its level, how many it refused and closed, and how long it was
 under pressure; none when it is off. Sessions that authenticated are
 never touched.
 
+`Kinds::CARRIER` gives `Event::CarrierDegraded { outbound, signal, count }`
+when an outbound multiplexed carrier (AnyTLS or Sail/1) hits a
+degradation signal (`DegradeSignal`: `SynackTimeout { reused }`,
+`ProbeTimeout { after }`, `PingTimeout`, `WriteStall`, or `DialTimeout`).
+Events are coalesced per `(outbound, signal)` over a 1 s window, and
+nothing is allocated when no one subscribes. Established relays that fail
+with a read/write error also emit `Event::DialFailed` with
+`DialStage::Transfer`.
+
 **A host's own admission.** Two checks on `Options`, registered before
 the start and kept across its runs and reloads, refuse what the host's
 own state says to (a credential revoked that no reload has taken out
@@ -841,20 +847,26 @@ before dispatcher binding, binding updates that existing unlisted snapshot;
 a successful unlisted submission therefore carries its binding too. Listing
 the number discards the superseded unlisted copy.
 
-A username is not an authentication version. For **named SS2022, VLESS
-and AnyTLS credentials**, `Options::credential_context(capacity, bind)`
-provides the missing registration point: the callback runs while the
-actual credential table entry is constructed, before it authenticates a
-session. `CredentialInfo` borrows the protocol, inbound tag, name and
-configured credential; use that exact row/version to select the immutable
-host snapshot. Never log the borrowed secret or resolve current identity
-by name at session capture. That entry's `UserRef` keeps the snapshot,
-independently of the shared name-based quota state. A replacement entry
-gets its own snapshot; sessions authenticated by the old entry still
-expose the old `SessionInfo::credential_context`, even if the replacement
-commits before `record_context` runs. The host can store an `Arc` to its
-own immutable business type there and copy it into `record_context`.
-Sail does not define that business type or history policy.
+A username is not an authentication version. For **named SS2022, VLESS,
+AnyTLS, HTTP and SOCKS credentials**, `Options::credential_context(capacity,
+bind)` provides the missing registration point: the callback runs while the
+actual credential table entry is constructed (including initial start,
+configuration reloads, `update_inbound_resources`, and
+`Instance::{add,replace,remove}_inbound_user`, `replace_inbound_users`), before it authenticates a
+session. `CredentialInfo` borrows the protocol (`"shadowsocks"`, `"vless"`,
+`"anytls"`, `"http"` or `"socks"`), inbound tag, name (`username` for HTTP
+and SOCKS) and configured credential; use that exact row/version to select
+the immutable host snapshot. Never log the borrowed secret or resolve
+current identity by name at session capture. That entry's `UserRef` keeps
+the snapshot, independently of the shared name-based quota state. A
+replacement entry gets its own snapshot; sessions authenticated by the old
+entry still expose the old `SessionInfo::credential_context`, even if the
+replacement commits before `record_context` runs. On `http` and `socks`
+inbounds, set `"require_auth": true` when starting with `"users": []` or
+emptying `users` at runtime so unauthenticated connections are rejected
+rather than admitted anonymously. The host can store an `Arc` to its own
+immutable business type there and copy it into `record_context`. Sail does
+not define that business type or history policy.
 
 Credential callbacks may run for candidates that are never committed;
 they must have no external side effects. Exhaustion or a panic fails
@@ -1026,6 +1038,93 @@ join a packet already handed to an external host writer. Rebuild and test
 those wrappers against the exact SDK source; older device results do not
 validate a new dependency. Protect physical egress before enabling capture
 and report genuine physical network state, not the capture interface.
+
+## Inbound TCP observer
+
+`Options::inbound_tcp_observer(Arc<dyn InboundTcpObserver>)` tells the
+host of each TCP connection sail's own inbounds accept (Trojan, VLESS,
+VMess, Shadowsocks, AnyTLS, ShadowTLS, Sail/1, HTTP, SOCKS, mixed, and
+the layers under them, REALITY and TLS among them; not QUIC, TUN or a
+host's own links). It is the instance's, for all its runs and reloads.
+Without one nothing is measured: a connection costs one `Option` check.
+
+```rust
+struct Observer;
+impl InboundTcpObserver for Observer {
+    fn sample_policy(&self) -> SamplePolicy {
+        let mut policy = SamplePolicy::default();
+        policy.min_interval = Duration::from_secs(30);
+        policy
+    }
+    fn on_handshake(&self, e: &InboundHandshakeEvent<'_>) { /* ... */ }
+    fn on_tcp_sample(&self, s: &InboundTcpSample<'_>) { /* ... */ }
+}
+let options = Options::new().inbound_tcp_observer(Arc::new(Observer));
+```
+
+**Handshakes.** `on_handshake` is called once for each connection that
+reaches its handshake, as it ends, with `conn_id` (unique in the instance
+and increasing, across its runs), the inbound's tag, both addresses, the
+time from its accept and a `HandshakeOutcome`:
+
+| Outcome | When |
+|---|---|
+| `Ok` | It authenticated; `user` is its user's name where the protocol carries one session (not a multiplexed one's) |
+| `Timeout` | Not done within `inbound.handshake_timeout` |
+| `AuthFailed` | Refused: a credential that is no user's, or a protocol error the inbound treats as one |
+| `FallbackRelayed` | Failed to authenticate and relayed to the inbound's fallback, or REALITY's or ShadowTLS's handshake server |
+| `UserShutOut` | A user's credential that `user_limits` shuts out (quota, expiry, taken out of the inbound), relayed to a fallback or not |
+| `Evicted` | Closed as stalled under memory pressure (`inbound.memory_reserve`) |
+| `Closed` | Closed in its handshake as its inbound was removed or the instance stopped |
+| `IoError(kind)` | The connection failed otherwise |
+
+A connection refused before its handshake (admission, `admit_source`,
+`inbound.max_handshakes`) is not told: it has no `conn_id`. What happens
+once a handshake is `Ok` is the connection records' to tell.
+
+**Samples (Linux and Android).** While a connection carries data, it is
+sampled from its own reads and writes, with no timer: at most every
+`SamplePolicy::min_interval` (15 s by default), and only once the bytes the
+kernel counts as acknowledged and received moved `min_bytes` (256 KiB)
+since its previous sample. As it closes, a `SampleKind::Close` sample is
+taken if they moved `close_min_bytes` (64 KiB): a connection's `Close`
+sample, if any, is its last. An `InboundTcpSample` carries the kernel's
+`TCP_INFO`: the round-trip times, the congestion window and what is in
+flight, and the counters (bytes, segments, retransmissions, the limited
+times) as deltas since the previous sample. A field the kernel is too old
+to fill is `None` (the minimum RTT and unsent bytes from Linux 4.6, the
+delivery rate from 4.9, the limited times from 4.10). Elsewhere
+`on_tcp_sample` is never called. `sample_policy` is read once each time
+the instance starts.
+
+The callbacks run on the connection's task, synchronously: they must return
+quickly and never block (hand the event to a channel of the host's).
+Calls for different connections come in no particular order, from any of
+the instance's threads. A panic in one is caught and logged and the
+connection goes on, except under `panic = "abort"` (see Panics).
+
+## Multiplexed carriers
+
+Live multiplexed carriers (AnyTLS and Sail/1) are tracked per instance so
+the host can inspect them and gently rotate old idle inbound connections
+without interrupting active streams.
+
+- `instance.carriers(inbound_tag)` returns `Vec<CarrierInfo>` for live
+  inbound carriers of `inbound_tag` (`id`, `inbound`, `protocol`, `user`,
+  `source`, `age`, `streams`, `idle_for`, `queued_send_bytes`).
+- `instance.retire_idle_carriers(inbound_tag, RetireIdle)` selects live
+  carriers of `inbound_tag` with `streams == 0`, `age >= min_age`, and
+  `idle_for >= min_idle`, takes up to `max` oldest-first, and atomically
+  retires each only if it is still idle (sending a graceful `GOAWAY` first
+  when the protocol supports it, such as Sail/1). It returns a
+  `RetireReport { retired, candidates, skipped_busy }`. Active streams are
+  never interrupted.
+- `instance.outbound_carriers(outbound_tag)` returns
+  `Vec<OutboundCarrierInfo>` across all live AnyTLS and Sail/1 outbound
+  carrier pools (or the named outbound when `Some(tag)`), including
+  `age`, `streams`, `idle_for`, `last_recv_ago`, `srtt`, `min_rtt`,
+  `ping_unanswered_for`, `queued_send_bytes`, `blocked_writers`, and
+  `received_total`.
 
 ## Dialling
 

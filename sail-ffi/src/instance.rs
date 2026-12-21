@@ -4,7 +4,7 @@
 //! is its C face.
 
 use std::ffi::c_char;
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use sail::embed;
@@ -78,7 +78,6 @@ enum Source {
 }
 
 pub(crate) struct Instance {
-    pub id: sail::RuntimeId,
     core: embed::Instance,
     pub log: Arc<sail::app::logger::InstanceLog>,
     callbacks: Arc<Callbacks>,
@@ -86,8 +85,6 @@ pub(crate) struct Instance {
     /// The command service it serves, if it does.
     #[cfg(feature = "command-server")]
     server: Mutex<Option<crate::command::server::Server>>,
-    #[allow(dead_code)]
-    me: Weak<Instance>,
 }
 
 /// The settings the FFI reads before the core's.
@@ -172,17 +169,14 @@ impl Instance {
                 .clash_modes(true)
                 .log(log.clone()),
         )?;
-        let id = core.id();
-        let events = Events::new(id)?;
-        Ok(Arc::new_cyclic(|me| Instance {
-            id,
+        let events = Events::new(core.id())?;
+        Ok(Arc::new(Instance {
             core,
             log,
             callbacks,
             events,
             #[cfg(feature = "command-server")]
             server: Mutex::new(None),
-            me: me.clone(),
         }))
     }
 

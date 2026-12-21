@@ -26,14 +26,18 @@ use crate::app::api::api_server::ApiServer;
 
 // First: its macro is used by the modules below.
 #[macro_use]
+#[cfg(feature = "fault-injection")]
 pub mod fault;
+#[macro_use]
+#[cfg(not(feature = "fault-injection"))]
+pub(crate) mod fault;
 
 pub mod adapter;
 #[cfg(feature = "alloc-stats")]
 pub mod alloc_stats;
 pub mod app;
 pub mod assets;
-pub mod clock;
+pub(crate) mod clock;
 pub mod common;
 pub mod config;
 pub mod control;
@@ -53,7 +57,10 @@ pub mod protocol;
 pub mod quiccore;
 pub mod runtime;
 pub mod session;
+#[cfg(feature = "fuzzing")]
 pub mod sniff;
+#[cfg(not(feature = "fuzzing"))]
+pub(crate) mod sniff;
 #[cfg(test)]
 pub(crate) mod test_ports;
 pub mod transport;
@@ -135,10 +142,11 @@ const LISTENER_ENDS_WITHIN: std::time::Duration = std::time::Duration::from_secs
 /// before the reason; and how a refusal that only a restart gets past
 /// ends. A service manager's scripts read these (OpenWrt's init script
 /// decides by them whether to restart): they are not reworded.
-pub const SIGHUP_RELOADED: &str = "SIGHUP: reloaded";
-pub const SIGHUP_NOT_LOADED: &str =
-    "SIGHUP: the configuration is not loaded, the one before runs on";
-pub const RESTART_TO_APPLY: &str = "restart to apply";
+#[cfg_attr(not(all(feature = "ctrlc", unix)), allow(dead_code))]
+const SIGHUP_RELOADED: &str = "SIGHUP: reloaded";
+#[cfg_attr(not(all(feature = "ctrlc", unix)), allow(dead_code))]
+const SIGHUP_NOT_LOADED: &str = "SIGHUP: the configuration is not loaded, the one before runs on";
+pub(crate) const RESTART_TO_APPLY: &str = "restart to apply";
 
 pub struct RuntimeManager {
     /// The runtime the instance runs on.
@@ -148,8 +156,6 @@ pub struct RuntimeManager {
     auto_reload: bool,
     reload_tx: mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), Error>>>,
     shutdown_tx: mpsc::Sender<()>,
-    #[cfg(feature = "inbound-tun")]
-    network_change_tx: mpsc::Sender<NetworkChange>,
     /// The TUN inbound's stack, when there is one.
     #[cfg(feature = "inbound-tun")]
     tun_control: Option<net::netstack::NativeRuntimeControl>,
@@ -229,7 +235,6 @@ impl RuntimeManager {
         #[cfg(feature = "auto-reload")] auto_reload: bool,
         reload_tx: mpsc::Sender<std::sync::mpsc::SyncSender<Result<(), Error>>>,
         shutdown_tx: mpsc::Sender<()>,
-        #[cfg(feature = "inbound-tun")] network_change_tx: mpsc::Sender<NetworkChange>,
         instance: &app::instance::Instance,
     ) -> Arc<Self> {
         Arc::new_cyclic(|this| Self {
@@ -242,8 +247,6 @@ impl RuntimeManager {
             auto_reload,
             reload_tx,
             shutdown_tx,
-            #[cfg(feature = "inbound-tun")]
-            network_change_tx,
             #[cfg(feature = "inbound-tun")]
             tun_control: instance.tun_control.clone(),
             #[cfg(feature = "inbound-tun")]
@@ -425,12 +428,37 @@ impl RuntimeManager {
         );
     }
 
+    /// Whether a detected change carries no effective difference and should
+    /// not tear down active connections or TUN flows. Explicit host resets
+    /// (`HostPush`) and wake transitions (`Wake`) are never skipped here.
+    fn is_noop_detected_change(&self, change: &net::network::NetworkChange) -> bool {
+        if !change.old.differences(&change.new).is_empty() {
+            return false;
+        }
+        match change.reason {
+            net::network::ChangeReason::State => true,
+            net::network::ChangeReason::DefaultInterface => match self.env.auto_interface.get() {
+                Some(auto) => auto.current() == change.new.interface,
+                None => true,
+            },
+            net::network::ChangeReason::HostPush | net::network::ChangeReason::Wake => false,
+        }
+    }
+
     /// What the instance does when the network changes so that connections
     /// made on the one before do not survive, as sing-box resets its
     /// network (route/network.go:493-520): the DNS answers kept and the
     /// connections the DNS servers keep go, the connections go, and the
     /// TUN's flows; then a line in the log, which tests measure by.
     async fn network_moved(&self, change: &net::network::NetworkChange) {
+        if self.is_noop_detected_change(change) {
+            tracing::debug!(
+                "network changed: generation {}, reason={}, no effective change; skipped",
+                change.generation,
+                change.reason,
+            );
+            return;
+        }
         let started = std::time::Instant::now();
         let _update = self.update.lock().await;
         self.dns_client.load().network_changed().await;
@@ -775,26 +803,11 @@ impl RuntimeManager {
         self.reload_rechecking(None, Default::default()).await
     }
 
-    /// Reloads with `config`, as a reload from the file does: the host's,
-    /// for an instance started from a string.
-    pub async fn reload_with(&self, config: config::Config) -> Result<(), Error> {
-        self.reload_with_reporting(config).await.map(|_| ())
-    }
-
-    /// `reload_with`, and what it did to each inbound.
-    pub async fn reload_with_reporting(
-        &self,
-        config: config::Config,
-    ) -> Result<control::ReloadReport, Error> {
-        self.reload_rechecking(Some(config), Default::default())
-            .await
-    }
-
-    /// Reloads with `config`, or, with none, from the configuration file,
-    /// as `reload_with_reporting` and `reload_reporting` do, the
-    /// connections open treated as `options` says: kept, or rechecked
-    /// against the routing the reload leaves, and closed where it rejects
-    /// them (`RecheckOpen`). The report waits for the recheck.
+    /// Reloads with `config`, or, with none, from the configuration file
+    /// (as `reload_reporting` does), the connections open treated as
+    /// `options` says: kept, or rechecked against the routing the reload
+    /// leaves, and closed where it rejects them (`RecheckOpen`). The report
+    /// waits for the recheck.
     pub async fn reload_rechecking(
         &self,
         config: Option<config::Config>,
@@ -1550,16 +1563,29 @@ impl RuntimeManager {
         Ok(())
     }
 
-    #[cfg(feature = "inbound-tun")]
-    pub fn blocking_network_changed(&self, mtu: Option<usize>) -> Result<(), Error> {
-        let (res_tx, res_rx) = sync_channel(0);
-        self.network_change_tx
-            .blocking_send(NetworkChange {
-                mtu,
-                response: res_tx,
-            })
-            .map_err(|_| Error::RuntimeManager)?;
-        res_rx.recv().map_err(Error::SyncChannelRecv)?
+    /// Tells the instance what network the host is on (JSON, as
+    /// [`net::network::NetworkState`] reads it); sail's own detection is left
+    /// from then on.
+    pub fn set_network_state(&self, json: &str) -> Result<(), Error> {
+        let state = net::network::NetworkState::from_json(json).map_err(Error::Config)?;
+        self.network().push(state);
+        Ok(())
+    }
+
+    /// Tells the instance that the system goes to sleep (`asleep`) or woke:
+    /// timed checks and updates wait while it sleeps, and a wake after a long
+    /// sleep closes the idle carriers. From the first, the host's word on
+    /// sleeps replaces sail's detection of them.
+    pub fn host_sleep(&self, asleep: bool) {
+        if asleep {
+            info!("the host says the system sleeps");
+            self.network().sleep();
+            // What is kept is written before the system sleeps, as a phone's
+            // may never wake the process again.
+            self.env.cache_file.store_kept();
+        } else {
+            self.network().wake();
+        }
     }
 
     /// Asks the instance to stop, without waiting: a stop already asked
@@ -1626,15 +1652,8 @@ impl RuntimeManager {
 
 pub type RuntimeId = u16;
 
-/// A network change a host reports, and where its result goes.
-#[cfg(feature = "inbound-tun")]
-pub struct NetworkChange {
-    mtu: Option<usize>,
-    response: std::sync::mpsc::SyncSender<Result<(), Error>>,
-}
-
 lazy_static! {
-    pub static ref RUNTIME_MANAGER: Mutex<HashMap<RuntimeId, Arc<RuntimeManager>>> =
+    static ref RUNTIME_MANAGER: Mutex<HashMap<RuntimeId, Arc<RuntimeManager>>> =
         Mutex::new(HashMap::new());
 }
 
@@ -1716,8 +1735,7 @@ pub fn shutdown(key: RuntimeId) -> bool {
 
 /// Forgets the instance `key` as running or starting: after a run that
 /// unwound, which left them registered.
-#[doc(hidden)]
-pub fn forget(key: RuntimeId) {
+pub(crate) fn forget(key: RuntimeId) {
     runtime_managers().remove(&key);
     starting().remove(&key);
 }
@@ -1726,45 +1744,9 @@ pub fn forget(key: RuntimeId) {
 /// [`net::network::NetworkState`] reads it); sail's own detection is left
 /// from then on.
 pub fn set_network_state(key: RuntimeId, json: &str) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    let state = net::network::NetworkState::from_json(json).map_err(Error::Config)?;
-    manager.network().push(state);
-    Ok(())
-}
-
-/// Tells runtime `key` that the system goes to sleep (`asleep`) or woke:
-/// timed checks and updates wait while it sleeps, and a wake after a long
-/// sleep closes the idle carriers. From the first, the host's word on
-/// sleeps replaces sail's detection of them.
-pub fn host_sleep(key: RuntimeId, asleep: bool) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    if asleep {
-        info!("the host says the system sleeps");
-        manager.network().sleep();
-        // What is kept is written before the system sleeps, as a phone's
-        // may never wake the process again.
-        manager.env.cache_file.store_kept();
-    } else {
-        manager.network().wake();
-    }
-    Ok(())
-}
-
-/// Tells the TUN inbound of runtime `key` that the host's network changed,
-/// with the new interface MTU when it changed too. The call returns when the
-/// change has been applied — the connections and TUN flows of the network
-/// before are gone — so packets sent after it returns are not answered by
-/// what the change reset (a stall in that is logged, and does not hold the
-/// call past ten seconds).
-pub fn network_changed(key: RuntimeId, mtu: Option<usize>) -> Result<(), Error> {
-    let manager = runtime_manager(key).ok_or(Error::RuntimeManager)?;
-    #[cfg(feature = "inbound-tun")]
-    return manager.blocking_network_changed(mtu);
-    #[cfg(not(feature = "inbound-tun"))]
-    {
-        let _ = (manager, mtu);
-        Err(Error::Config(anyhow!("there is no tun inbound")))
-    }
+    runtime_manager(key)
+        .ok_or(Error::RuntimeManager)?
+        .set_network_state(json)
 }
 
 /// The interfaces `config` has sail make on `host`: its TUNs'.
@@ -1846,16 +1828,19 @@ async fn follow_default_interface(manager: Arc<RuntimeManager>) {
         settle(&changed, SETTLE_QUIET, SETTLE_MAX).await;
         // The instance's detector, whatever the configuration running says
         // of detection now: what a reload kept may still send by it.
-        let moved = match manager.env.auto_interface.get().cloned() {
+        // Only a change of the default interface itself triggers a
+        // DefaultInterface move; direct-subnet churn on other interfaces
+        // updates AutoInterface's table without resetting connections.
+        let default_changed = match manager.env.auto_interface.get().cloned() {
             Some(auto) => manager
                 .env
                 .scope
-                .spawn_blocking("default interface", move || auto.refresh())
+                .spawn_blocking("default interface", move || auto.refresh().default_changed)
                 .await
                 .unwrap_or(false),
             None => false,
         };
-        let reason = if moved {
+        let reason = if default_changed {
             net::network::ChangeReason::DefaultInterface
         } else {
             net::network::ChangeReason::State
@@ -1864,7 +1849,7 @@ async fn follow_default_interface(manager: Arc<RuntimeManager>) {
         follow_nat64(&manager).await;
         // The interface sail sends through moved though the state, pushed
         // or not detected, says nothing of it.
-        if moved && !told {
+        if default_changed && !told {
             manager.network().announce(reason);
         }
     }
@@ -2153,20 +2138,9 @@ pub(crate) fn dial_defaults(
 }
 
 /// Checks a configuration file by building everything in it, short of
-/// listening or connecting.
-pub fn test_config(config_path: &str) -> Result<(), Error> {
-    test_config_with(config_path, &runtime::RuntimeEnv::default())
-}
-
-/// `test_config`, with the tuning and host the instance would run with.
-pub fn test_config_with(config_path: &str, env: &runtime::RuntimeEnv) -> Result<(), Error> {
-    let config = config::from_file_for(config_path, &env.host).map_err(Error::Config)?;
-    check_taking(config, env).map_err(Error::Config)
-}
-
-/// `test_config_with`, and the warnings a start would log: what reading
-/// the file found, and what building it logged, as `sing-box check`
-/// prints its warnings.
+/// listening or connecting, and returns the warnings a start would log:
+/// what reading the file found, and what building it logged, as
+/// `sing-box check` prints its warnings.
 pub fn test_config_with_warnings(
     config_path: &str,
     env: &runtime::RuntimeEnv,
@@ -2367,8 +2341,6 @@ pub fn start(rt_id: RuntimeId, opts: StartOptions) -> Result<(), Error> {
 fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<(), Error> {
     let (reload_tx, mut reload_rx) = mpsc::channel(1);
     let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
-    #[cfg(feature = "inbound-tun")]
-    let (network_change_tx, mut network_change_rx) = mpsc::channel::<NetworkChange>(1);
 
     let config_path = match opts.config {
         Config::File(ref p) => Some(p.to_owned()),
@@ -2594,8 +2566,6 @@ fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<()
         opts.auto_reload,
         reload_tx,
         shutdown_tx,
-        #[cfg(feature = "inbound-tun")]
-        network_change_tx,
         &instance,
     );
     // Their updater is spawned and the TUN has its feed.
@@ -2682,20 +2652,6 @@ fn run(rt_id: RuntimeId, opts: StartOptions, start: &Arc<Starting>) -> Result<()
             }
             let _ = rm.detect_network(net::network::ChangeReason::State).await;
             std::future::pending().await
-        }));
-    }
-
-    // Monitor network changes the host reports.
-    #[cfg(feature = "inbound-tun")]
-    {
-        let rm = runtime_manager.clone();
-        tasks.push(Box::pin(async move {
-            while let Some(change) = network_change_rx.recv().await {
-                let res = rm.network_changed(change.mtu).await;
-                if change.response.send(res).is_err() {
-                    warn!("sending network change result failed");
-                }
-            }
         }));
     }
 
@@ -3213,6 +3169,121 @@ mod tests {
         assert!(shutdown(ID));
         started.join().unwrap().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "outbound-direct")]
+    #[tokio::test]
+    async fn network_moved_skips_noop_detected_changes_and_closes_real_or_host_resets() {
+        use crate::control::events::ClosedBy;
+        use crate::net::network::{ChangeReason, NetworkChange, NetworkState, NetworkType};
+        use std::sync::Arc;
+
+        let config = config::from_string(r#"{"outbounds":[{"type":"direct"}]}"#).unwrap();
+        let on = |iface: &str, addr: &str| NetworkState {
+            interface: Some(iface.into()),
+            kind: Some(NetworkType::Wifi),
+            gateway: Some("192.168.1.1".parse().unwrap()),
+            addresses: vec![addr.parse().unwrap()],
+            ..Default::default()
+        };
+
+        let make_manager = |auto_iface: Option<&'static str>| {
+            let dial = Arc::new(net::DialDefaults::new(&config.route).unwrap());
+            let env = Arc::new(runtime::RuntimeEnv::default());
+            if let Some(iface) = auto_iface {
+                let detect: net::interface::Detect = match iface {
+                    "en0" => || Ok("en0".into()),
+                    "en1" => || Ok("en1".into()),
+                    _ => unreachable!(),
+                };
+                let _ = env
+                    .auto_interface
+                    .set(net::interface::AutoInterface::new(vec![], detect));
+            }
+            let instance =
+                app::instance::Instance::build(&config, config.route.rules.clone(), env, dial)
+                    .unwrap();
+            let (reload_tx, _reload_rx) = mpsc::channel(1);
+            let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+            let manager = RuntimeManager::new(
+                #[cfg(feature = "auto-reload")]
+                0,
+                None,
+                #[cfg(feature = "auto-reload")]
+                false,
+                reload_tx,
+                shutdown_tx,
+                &instance,
+            );
+            let (client, _peer) = tokio::io::duplex(64);
+            let sess = session::Session::default();
+            sess.state
+                .get::<net::dial::BoundInterface>()
+                .set(net::dial::Egress::DefaultRoute);
+            let (_stream, counter) = manager.stat_manager.stat_stream_id(Box::new(client), sess);
+            (manager, _stream, counter)
+        };
+
+        // 1. Empty DefaultInterface when auto_interface agrees with snapshot: skipped.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let en0 = Arc::new(on("en0", "192.168.1.2/24"));
+        let noop_default = NetworkChange {
+            generation: 2,
+            reason: ChangeReason::DefaultInterface,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&noop_default).await;
+        assert!(!counter.closer.is_closed());
+
+        // 2. Empty State change: skipped.
+        let noop_state = NetworkChange {
+            generation: 3,
+            reason: ChangeReason::State,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&noop_state).await;
+        assert!(!counter.closer.is_closed());
+
+        // 3. DefaultInterface with old == new, but auto_interface actually moved to en1:
+        // resets connections.
+        let (manager, _stream, counter) = make_manager(Some("en1"));
+        manager.network_moved(&noop_default).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 4. Explicit HostPush with old == new: must still reset connections.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let host_reset = NetworkChange {
+            generation: 4,
+            reason: ChangeReason::HostPush,
+            old: en0.clone(),
+            new: en0.clone(),
+        };
+        manager.network_moved(&host_reset).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 5. Real default interface change: closes affected connections.
+        let (manager, _stream, counter) = make_manager(Some("en1"));
+        let real_iface_move = NetworkChange {
+            generation: 5,
+            reason: ChangeReason::DefaultInterface,
+            old: en0.clone(),
+            new: Arc::new(on("en1", "10.0.0.2/24")),
+        };
+        manager.network_moved(&real_iface_move).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
+
+        // 6. Real DHCP address change on the same interface: closes affected connections.
+        let (manager, _stream, counter) = make_manager(Some("en0"));
+        let dhcp_change = NetworkChange {
+            generation: 6,
+            reason: ChangeReason::State,
+            old: en0,
+            new: Arc::new(on("en0", "192.168.1.3/24")),
+        };
+        manager.network_moved(&dhcp_change).await;
+        assert_eq!(counter.closer.closed_by(), Some(ClosedBy::Network));
     }
 
     #[test]
