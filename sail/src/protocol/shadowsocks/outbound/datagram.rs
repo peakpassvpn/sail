@@ -4,7 +4,7 @@ use std::{convert::TryFrom, io, sync::Arc};
 use async_trait::async_trait;
 use bytes::{BufMut, BytesMut};
 
-use crate::{adapter::*, session::*};
+use crate::{adapter::*, session::*, transport::uot::SingleDomainFallback};
 
 use super::shadow::{self, ShadowedDatagram};
 
@@ -79,17 +79,19 @@ impl OutboundDatagram for Datagram {
     ) {
         let dgram = Arc::new(self.dgram);
         let (r, s) = self.socket.split();
+        let fallback = SingleDomainFallback::from_option(self.destination);
         (
             Box::new(DatagramRecvHalf(
                 dgram.clone(),
                 r,
-                self.destination,
+                fallback.clone(),
                 Vec::new(),
             )),
             Box::new(DatagramSendHalf {
                 dgram,
                 send_half: s,
                 server_addr: self.server_addr,
+                single_domain: fallback,
             }),
         )
     }
@@ -99,7 +101,7 @@ impl OutboundDatagram for Datagram {
 pub struct DatagramRecvHalf(
     Arc<ShadowedDatagram>,
     Box<dyn OutboundDatagramRecvHalf>,
-    Option<SocksAddr>,
+    Option<SingleDomainFallback>,
     Vec<u8>,
 );
 
@@ -115,7 +117,11 @@ impl OutboundDatagramRecvHalf for DatagramRecvHalf {
         assert!(payload_len <= buf.len());
         buf[..payload_len]
             .copy_from_slice(&plaintext[src_addr.size()..src_addr.size() + payload_len]);
-        Ok((payload_len, self.2.clone().unwrap_or(src_addr)))
+        let src_addr = match &self.2 {
+            Some(fallback) => fallback.map_reply(src_addr),
+            None => src_addr,
+        };
+        Ok((payload_len, src_addr))
     }
 }
 
@@ -123,11 +129,15 @@ pub struct DatagramSendHalf {
     dgram: Arc<ShadowedDatagram>,
     send_half: Box<dyn OutboundDatagramSendHalf>,
     server_addr: SocksAddr,
+    single_domain: Option<SingleDomainFallback>,
 }
 
 #[async_trait]
 impl OutboundDatagramSendHalf for DatagramSendHalf {
     async fn send_to(&mut self, buf: &[u8], target: &SocksAddr) -> io::Result<usize> {
+        if let Some(fallback) = &self.single_domain {
+            fallback.record_target(target);
+        }
         let mut send_buf = BytesMut::new();
         target.write_buf(&mut send_buf, SocksAddrWireType::PortLast);
         send_buf.put_slice(buf);

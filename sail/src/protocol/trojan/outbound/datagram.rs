@@ -7,7 +7,7 @@ use sha2::{Digest, Sha224};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
 use tracing::trace;
 
-use crate::{adapter::*, session::*};
+use crate::{adapter::*, session::*, transport::uot::SingleDomainFallback};
 
 pub struct Handler {
     pub address: String,
@@ -82,14 +82,15 @@ where
         Box<dyn OutboundDatagramSendHalf>,
     ) {
         let (r, w) = tokio::io::split(self.stream);
+        let fallback = SingleDomainFallback::from_option(self.destination);
         (
-            Box::new(DatagramRecvHalf(r, self.destination)),
-            Box::new(DatagramSendHalf(w, self.head)),
+            Box::new(DatagramRecvHalf(r, fallback.clone())),
+            Box::new(DatagramSendHalf(w, self.head, fallback)),
         )
     }
 }
 
-pub struct DatagramRecvHalf<T>(ReadHalf<T>, Option<SocksAddr>);
+pub struct DatagramRecvHalf<T>(ReadHalf<T>, Option<SingleDomainFallback>);
 
 #[async_trait]
 impl<T> OutboundDatagramRecvHalf for DatagramRecvHalf<T>
@@ -106,29 +107,20 @@ where
             return Err(io::Error::new(io::ErrorKind::Interrupted, "Small buffer"));
         }
         self.0.read_exact(&mut buf[..payload_len]).await?;
-        // If the initial destination is of domain type, we return that
-        // domain address instead of the real source address. That also
-        // means we assume all received packets are comming from a same
-        // address.
-        if let Some(dest) = &self.1 {
-            trace!(
-                "trojan outbound received UDP {} bytes from {}",
-                payload_len,
-                dest
-            );
-            Ok((payload_len, dest.clone()))
-        } else {
-            trace!(
-                "trojan outbound received UDP {} bytes from {}",
-                payload_len,
-                &addr
-            );
-            Ok((payload_len, addr))
-        }
+        let addr = match &self.1 {
+            Some(fallback) => fallback.map_reply(addr),
+            None => addr,
+        };
+        trace!(
+            "trojan outbound received UDP {} bytes from {}",
+            payload_len,
+            &addr
+        );
+        Ok((payload_len, addr))
     }
 }
 
-pub struct DatagramSendHalf<T>(WriteHalf<T>, Option<BytesMut>);
+pub struct DatagramSendHalf<T>(WriteHalf<T>, Option<BytesMut>, Option<SingleDomainFallback>);
 
 #[async_trait]
 impl<T> OutboundDatagramSendHalf for DatagramSendHalf<T>
@@ -136,6 +128,9 @@ where
     T: AsyncRead + AsyncWrite + Send + Sync,
 {
     async fn send_to(&mut self, buf: &[u8], target: &SocksAddr) -> io::Result<usize> {
+        if let Some(fallback) = &self.2 {
+            fallback.record_target(target);
+        }
         trace!("trojan outbound send UDP {} bytes to {}", buf.len(), target);
         let mut data = BytesMut::new();
         target.write_buf(&mut data, SocksAddrWireType::PortLast);
