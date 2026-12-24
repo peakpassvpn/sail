@@ -17,6 +17,7 @@
 
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::anyhow;
@@ -279,6 +280,56 @@ where
     }
 }
 
+/// Maps an IP reply back to a UDP association's initial domain target only
+/// while the association has sent exclusively to that domain and the server
+/// replies with an IP on the same port.
+///
+/// Once a second target is sent on the same association (for example a STUN
+/// domain followed by a media server IP), or when the server already reports
+/// a domain source address, replies keep their wire source address.
+#[derive(Clone)]
+pub(crate) struct SingleDomainFallback {
+    destination: SocksAddr,
+    multi_target: Arc<AtomicBool>,
+}
+
+impl SingleDomainFallback {
+    pub(crate) fn new(destination: &SocksAddr) -> Option<Self> {
+        destination.is_domain().then(|| Self {
+            destination: destination.clone(),
+            multi_target: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    #[cfg(any(feature = "outbound-shadowsocks", feature = "outbound-trojan"))]
+    pub(crate) fn from_option(destination: Option<SocksAddr>) -> Option<Self> {
+        destination
+            .filter(SocksAddr::is_domain)
+            .map(|destination| Self {
+                destination,
+                multi_target: Arc::new(AtomicBool::new(false)),
+            })
+    }
+
+    #[inline]
+    pub(crate) fn record_target(&self, target: &SocksAddr) {
+        if !self.multi_target.load(Ordering::Relaxed) && target != &self.destination {
+            self.multi_target.store(true, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn map_reply(&self, addr: SocksAddr) -> SocksAddr {
+        if matches!(addr, SocksAddr::Ip(ip) if ip.port() == self.destination.port())
+            && !self.multi_target.load(Ordering::Acquire)
+        {
+            self.destination.clone()
+        } else {
+            addr
+        }
+    }
+}
+
 /// An outbound stream carrying UDP, its request already sent, not in
 /// connect mode: every packet names its address, so that one stream can
 /// reach any.
@@ -286,10 +337,9 @@ pub struct OutboundDatagram<S> {
     stream: S,
     #[cfg(feature = "internal-udp-target-diagnostics")]
     diagnostic_trace: Option<crate::app::udp_target_diagnostics::Trace>,
-    /// A domain destination, which replies are reported as coming from, as
-    /// the trojan outbound does: the server answers from the address it
-    /// resolved.
-    destination: Option<SocksAddr>,
+    /// Initial domain destination for single-target IP-reply unmapping; once
+    /// a second target is sent on this stream, replies keep their wire address.
+    single_domain: Option<SingleDomainFallback>,
 }
 
 impl<S> OutboundDatagram<S> {
@@ -307,7 +357,7 @@ impl<S> OutboundDatagram<S> {
     pub fn new(stream: S, destination: &SocksAddr) -> Self {
         OutboundDatagram {
             stream,
-            destination: destination.is_domain().then(|| destination.clone()),
+            single_domain: SingleDomainFallback::new(destination),
             #[cfg(feature = "internal-udp-target-diagnostics")]
             diagnostic_trace: None,
         }
@@ -328,10 +378,11 @@ where
         (
             Box::new(OutboundRecvHalf {
                 r,
-                destination: self.destination,
+                single_domain: self.single_domain.clone(),
             }),
             Box::new(OutboundSendHalf {
                 w,
+                single_domain: self.single_domain,
                 #[cfg(feature = "internal-udp-target-diagnostics")]
                 diagnostic_trace: self.diagnostic_trace,
             }),
@@ -341,7 +392,7 @@ where
 
 struct OutboundRecvHalf<S> {
     r: ReadHalf<S>,
-    destination: Option<SocksAddr>,
+    single_domain: Option<SingleDomainFallback>,
 }
 
 #[async_trait]
@@ -353,7 +404,13 @@ where
         loop {
             let addr = read_addr(&mut self.r).await?;
             match read_payload(&mut self.r, buf).await? {
-                Some(n) => return Ok((n, self.destination.clone().unwrap_or(addr))),
+                Some(n) => {
+                    let addr = match &self.single_domain {
+                        Some(fallback) => fallback.map_reply(addr),
+                        None => addr,
+                    };
+                    return Ok((n, addr));
+                }
                 None => tracing::debug!("udp-over-tcp: dropped a packet too large"),
             }
         }
@@ -362,6 +419,7 @@ where
 
 struct OutboundSendHalf<S> {
     w: WriteHalf<S>,
+    single_domain: Option<SingleDomainFallback>,
     #[cfg(feature = "internal-udp-target-diagnostics")]
     diagnostic_trace: Option<crate::app::udp_target_diagnostics::Trace>,
 }
@@ -372,6 +430,9 @@ where
     S: AsyncRead + AsyncWrite + Send + Sync + Unpin + 'static,
 {
     async fn send_to(&mut self, buf: &[u8], target: &SocksAddr) -> io::Result<usize> {
+        if let Some(fallback) = &self.single_domain {
+            fallback.record_target(target);
+        }
         // With the feature off, the write as it was: any other shape of
         // this body grows the boxed future of every packet (measured by
         // tests/test_diagnostics_off_alloc.rs).
@@ -575,6 +636,86 @@ mod tests {
             assert_eq!(read_addr(&mut r).await.unwrap(), v6);
             assert_eq!(read_payload(&mut r, &mut out).await.unwrap(), None);
             assert!(r.is_empty());
+        });
+    }
+
+    #[test]
+    fn outbound_multi_target_preserves_wire_source_addresses() {
+        runtime().block_on(async {
+            let stun = SocksAddr::Domain("stun.example.test".into(), 3478);
+            let media = SocksAddr::from((Ipv4Addr::new(203, 0, 113, 10), 50000));
+            let stun2 = SocksAddr::Domain("stun2.example.test".into(), 3478);
+
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let dgram = Box::new(OutboundDatagram::new(client_io, &stun));
+            let (mut recv, mut send) = crate::adapter::OutboundDatagram::split(dgram);
+
+            // First packet to initial domain, second packet to a raw media IP.
+            send.send_to(b"stun", &stun).await.unwrap();
+            send.send_to(b"dtls", &media).await.unwrap();
+
+            // Server writes back domain reply for STUN, raw IP reply for media,
+            // and a second domain reply.
+            server_io
+                .write_all(&encode_packet(Some(&stun), b"ok-stun").unwrap())
+                .await
+                .unwrap();
+            server_io
+                .write_all(&encode_packet(Some(&media), b"ok-dtls").unwrap())
+                .await
+                .unwrap();
+            server_io
+                .write_all(&encode_packet(Some(&stun2), b"ok-stun2").unwrap())
+                .await
+                .unwrap();
+
+            let mut buf = [0u8; 64];
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"ok-stun".as_slice(), stun));
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"ok-dtls".as_slice(), media));
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"ok-stun2".as_slice(), stun2));
+        });
+    }
+
+    #[test]
+    fn outbound_single_domain_maps_same_port_ip_reply_only() {
+        runtime().block_on(async {
+            let stun = SocksAddr::Domain("stun.example.test".into(), 3478);
+            let resolved = SocksAddr::from((Ipv4Addr::new(198, 51, 100, 1), 3478));
+            let other_port = SocksAddr::from((Ipv4Addr::new(198, 51, 100, 1), 9999));
+            let other_domain = SocksAddr::Domain("other.example.test".into(), 3478);
+
+            let (client_io, mut server_io) = tokio::io::duplex(4096);
+            let dgram = Box::new(OutboundDatagram::new(client_io, &stun));
+            let (mut recv, mut send) = crate::adapter::OutboundDatagram::split(dgram);
+
+            send.send_to(b"q", &stun).await.unwrap();
+
+            // Single-target IP reply on matching port maps back to initial domain.
+            server_io
+                .write_all(&encode_packet(Some(&resolved), b"a1").unwrap())
+                .await
+                .unwrap();
+            // Mismatched port is preserved as-is.
+            server_io
+                .write_all(&encode_packet(Some(&other_port), b"a2").unwrap())
+                .await
+                .unwrap();
+            // Server-supplied domain is never overwritten.
+            server_io
+                .write_all(&encode_packet(Some(&other_domain), b"a3").unwrap())
+                .await
+                .unwrap();
+
+            let mut buf = [0u8; 64];
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"a1".as_slice(), stun));
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"a2".as_slice(), other_port));
+            let (n, src) = recv.recv_from(&mut buf).await.unwrap();
+            assert_eq!((&buf[..n], src), (b"a3".as_slice(), other_domain));
         });
     }
 }

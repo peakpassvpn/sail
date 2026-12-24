@@ -4,7 +4,7 @@ use std::{convert::TryFrom, io, sync::Arc};
 
 use async_trait::async_trait;
 
-use crate::{adapter::*, net::*, session::*};
+use crate::{adapter::*, net::*, session::*, transport::uot::SingleDomainFallback};
 
 use super::sip022::{stream, udp, Method};
 
@@ -110,17 +110,19 @@ impl OutboundDatagram for Datagram {
         Box<dyn OutboundDatagramSendHalf>,
     ) {
         let (r, s) = self.socket.split();
+        let fallback = SingleDomainFallback::from_option(self.destination);
         (
             Box::new(RecvHalf {
                 receiver: self.receiver,
                 inner: r,
-                destination: self.destination,
+                single_domain: fallback.clone(),
                 buf: Vec::new(),
             }),
             Box::new(SendHalf {
                 sender: self.sender,
                 inner: s,
                 server_addr: self.server_addr,
+                single_domain: fallback,
             }),
         )
     }
@@ -129,7 +131,7 @@ impl OutboundDatagram for Datagram {
 struct RecvHalf {
     receiver: udp::ClientReceiver,
     inner: Box<dyn OutboundDatagramRecvHalf>,
-    destination: Option<SocksAddr>,
+    single_domain: Option<SingleDomainFallback>,
     buf: Vec<u8>,
 }
 
@@ -155,7 +157,11 @@ impl OutboundDatagramRecvHalf for RecvHalf {
                 continue;
             }
             buf[..payload.len()].copy_from_slice(payload);
-            return Ok((payload.len(), self.destination.clone().unwrap_or(src)));
+            let src = match &self.single_domain {
+                Some(fallback) => fallback.map_reply(src),
+                None => src,
+            };
+            return Ok((payload.len(), src));
         }
     }
 }
@@ -164,11 +170,15 @@ struct SendHalf {
     sender: udp::ClientSender,
     inner: Box<dyn OutboundDatagramSendHalf>,
     server_addr: SocksAddr,
+    single_domain: Option<SingleDomainFallback>,
 }
 
 #[async_trait]
 impl OutboundDatagramSendHalf for SendHalf {
     async fn send_to(&mut self, buf: &[u8], target: &SocksAddr) -> io::Result<usize> {
+        if let Some(fallback) = &self.single_domain {
+            fallback.record_target(target);
+        }
         let packet = self.sender.encode(target, buf)?;
         self.inner.send_to(&packet, &self.server_addr).await?;
         Ok(buf.len())
