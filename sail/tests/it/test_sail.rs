@@ -776,6 +776,10 @@ fn test_sail_fallback_immediate_and_cross_session_replay_rejected() -> anyhow::R
                         if let Ok(n) = conn.read(&mut buf).await {
                             if n > 0 {
                                 let _ = conn.write_all(b"HTTP/1.1 200 FALLBACK\r\n\r\n").await;
+                                // Half-close and drain so Windows does not emit TCP RST
+                                // while the client is still reading the fallback response.
+                                let _ = conn.shutdown().await;
+                                while matches!(conn.read(&mut buf).await, Ok(n) if n > 0) {}
                             }
                         }
                     });
