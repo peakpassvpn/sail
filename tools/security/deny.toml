@@ -41,7 +41,6 @@ allow-registry = [
 allow-git = [
   "https://github.com/peakpassvpn/btls.git",
   "https://github.com/peakpassvpn/quinn.git",
-  "https://github.com/peakpassvpn/quinn-btls.git",
 ]
 
 # Advisories allowed, each with its reason; tools/security/check.sh passes

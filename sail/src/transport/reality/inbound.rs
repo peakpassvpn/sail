@@ -414,25 +414,23 @@ impl Handler {
         let secret = SecretSlot::default();
         ssl.set_ex_data(secret_index(), secret.clone());
         let group = [target.group];
-        // SAFETY: `ssl` is valid and `group` outlives the call. BoringSSL
-        // has no TLS 1.3 cipher suite list; its choice is steered instead:
-        // told it has AES hardware it takes the client's first suite, told
-        // it has none ChaCha20 first, and under the CNSA policy AES-256-GCM
-        // first. The `Shaper` checks what it chose.
+        // SAFETY: `ssl` is valid and `group` outlives the call.
         unsafe {
             if btls_sys::SSL_set1_group_ids(ssl.as_ptr(), group.as_ptr(), 1) != 1 {
                 return Err(io::Error::other("set the key exchange group failed"));
             }
-            match target.cipher_suite {
-                0x1302 => {
-                    btls_sys::SSL_set_compliance_policy(
-                        ssl.as_ptr(),
-                        btls_sys::ssl_compliance_policy_t::ssl_compliance_policy_cnsa_202407,
-                    );
-                }
-                0x1303 => btls_sys::SSL_set_aes_hw_override(ssl.as_ptr(), 0),
-                _ => btls_sys::SSL_set_aes_hw_override(ssl.as_ptr(), 1),
-            }
+        }
+        // Pin BoringSSL's TLS 1.3 server choice to the target's cipher suite.
+        // The `Shaper` checks what it chose.
+        let cipher = match target.cipher_suite {
+            0x1301 => Some(btls::ssl::Tls13Cipher::AES_128_GCM_SHA256),
+            0x1302 => Some(btls::ssl::Tls13Cipher::AES_256_GCM_SHA384),
+            0x1303 => Some(btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256),
+            _ => None,
+        };
+        if let Some(cipher) = cipher {
+            ssl.set_tls13_ciphers(&[cipher])
+                .map_err(|e| io::Error::other(format!("set TLS 1.3 cipher failed: {e}")))?;
         }
         Ok((BoringConnection::server(ssl)?, secret))
     }

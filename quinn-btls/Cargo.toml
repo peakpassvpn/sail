@@ -1,0 +1,48 @@
+[package]
+name = "quinn-btls"
+version = "0.1.0"
+authors = ["0x676e67 <gngppz@gmail.com>"]
+license = "MIT OR Apache-2.0"
+edition = "2021"
+rust-version = "1.85"
+repository = "https://github.com/0x676e67/quinn-btls"
+description = "BoringSSL crypto provider for quinn"
+keywords = ["quic"]
+categories = ["network-programming", "asynchronous"]
+
+[badges]
+maintenance = { status = "passively-maintained" }
+
+[features]
+default = ["btls/default", "runtime-tokio"]
+runtime-tokio = ["quinn/runtime-tokio"]
+
+# Use a FIPS-validated version of boringssl.
+fips = ["btls/fips"]
+
+# Add a prefix to all symbols in libcrypto and libssl to prevent conflicts
+# with OpenSSL versions that might be linked in the same process.
+prefix-symbols = ["btls/prefix-symbols"]
+
+[dependencies]
+btls = "0.5.6"
+btls-sys = "0.5.6"
+bytes = "1"
+foreign-types-shared = "0.3"
+lru = "0.18.2"
+quinn = { version = "0.11.9", default-features = false }
+quinn-proto = { version = "0.11.13", default-features = false }
+rand = "0.10.0"
+hex = "0.4.3"
+tracing = "0.1"
+
+[dev-dependencies]
+hex-literal = "1.0"
+rcgen = "0.13"
+tokio = { version = "1", features = [
+    "rt",
+    "rt-multi-thread",
+    "time",
+    "macros",
+    "sync",
+] }

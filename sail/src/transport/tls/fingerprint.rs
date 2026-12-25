@@ -242,8 +242,14 @@ mod firefox {
         ExtensionType::ENCRYPTED_CLIENT_HELLO,
     ];
 
+    const TLS13_CIPHERS: &[btls::ssl::Tls13Cipher] = &[
+        btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+        btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+        btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+    ];
+
     pub(super) fn configure(builder: &mut SslConnectorBuilder) -> Result<()> {
-        builder.set_preserve_tls13_cipher_list(true);
+        builder.set_tls13_ciphers(TLS13_CIPHERS)?;
         builder.set_cipher_list(CIPHERS)?;
         builder.set_curves_list(CURVES)?;
         builder.set_verify_algorithm_prefs(SIGALGS)?;
@@ -329,8 +335,14 @@ mod safari {
         ExtensionType::CERT_COMPRESSION,
     ];
 
+    const TLS13_CIPHERS: &[btls::ssl::Tls13Cipher] = &[
+        btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+        btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+        btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+    ];
+
     pub(super) fn configure(builder: &mut SslConnectorBuilder) -> Result<()> {
-        builder.set_preserve_tls13_cipher_list(true);
+        builder.set_tls13_ciphers(TLS13_CIPHERS)?;
         builder.set_cipher_list(CIPHERS)?;
         builder.set_curves_list(CURVES)?;
         builder.set_verify_algorithm_prefs(SIGALGS)?;
@@ -410,8 +422,14 @@ mod android {
         ExtensionType::SUPPORTED_VERSIONS,
     ];
 
+    const TLS13_CIPHERS: &[btls::ssl::Tls13Cipher] = &[
+        btls::ssl::Tls13Cipher::AES_128_GCM_SHA256,
+        btls::ssl::Tls13Cipher::AES_256_GCM_SHA384,
+        btls::ssl::Tls13Cipher::CHACHA20_POLY1305_SHA256,
+    ];
+
     pub(super) fn configure(builder: &mut SslConnectorBuilder) -> Result<()> {
-        builder.set_preserve_tls13_cipher_list(true);
+        builder.set_tls13_ciphers(TLS13_CIPHERS)?;
         builder.set_cipher_list(CIPHERS)?;
         builder.set_curves_list(CURVES)?;
         builder.set_verify_algorithm_prefs(SIGALGS)?;
