@@ -424,12 +424,12 @@ fn usable(row: &MIB_IF_ROW2, physical: bool) -> bool {
         && !(physical && row.Type == IF_TYPE_PROP_VIRTUAL)
 }
 
-/// The interface of the IPv4 default route with the lowest route and
-/// interface metric, among those up, connected and not virtual, as
+/// The interface of the default route (`0.0.0.0/0` or `::/0`) with the lowest
+/// route and interface metric, among those up, connected and not virtual, as
 /// sing-tun picks it (monitor_windows.go:60-115).
-pub(crate) fn default_interface() -> io::Result<Luid> {
+fn default_interface_for(v6: bool) -> io::Result<Luid> {
     let mut best: Option<(u64, Luid)> = None;
-    for route in forward_rows(AF_INET)? {
+    for route in forward_rows(family(v6))? {
         if route.DestinationPrefix.PrefixLength != 0 {
             continue;
         }
@@ -440,7 +440,7 @@ pub(crate) fn default_interface() -> io::Result<Luid> {
         if !usable(&row, true) {
             continue;
         }
-        let Ok(ip) = luid.ip_interface(false) else {
+        let Ok(ip) = luid.ip_interface(v6) else {
             continue;
         };
         if !ip.Connected {
@@ -454,9 +454,25 @@ pub(crate) fn default_interface() -> io::Result<Luid> {
     best.map(|(_, luid)| luid).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
-            "no IPv4 default route through an interface that is up and connected",
+            if v6 {
+                "no IPv6 default route through an interface that is up and connected"
+            } else {
+                "no IPv4 default route through an interface that is up and connected"
+            },
         )
     })
+}
+
+/// The interface of the IPv4 default route with the lowest route and
+/// interface metric, among those up, connected and not virtual.
+pub(crate) fn default_interface() -> io::Result<Luid> {
+    default_interface_for(false)
+}
+
+/// The interface of the IPv4 default route, falling back to the IPv6 default
+/// route on IPv6-only networks.
+pub(crate) fn default_interface_any() -> io::Result<Luid> {
+    default_interface_for(false).or_else(|_| default_interface_for(true))
 }
 
 /// The networks the interfaces that are up are directly on, loopback

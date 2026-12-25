@@ -29,6 +29,7 @@ use crate::net::network::{NetworkInterface, NetworkState, NetworkType};
 struct Adapter {
     name: String,
     guid: String,
+    luid: u64,
     index: u32,
     mtu: u32,
     if_type: u32,
@@ -59,7 +60,10 @@ pub(super) fn detect() -> NetworkState {
             constrained: false,
         })
         .collect();
-    let Some(adapter) = default(adapters) else {
+    let route_luid = crate::platform::windows::ip_helper::default_interface_any()
+        .ok()
+        .map(|l| l.0);
+    let Some(adapter) = default(adapters, route_luid) else {
         return state;
     };
     let kind = kind(adapter.if_type);
@@ -83,16 +87,24 @@ pub(super) fn detect() -> NetworkState {
     state
 }
 
-/// The adapter the default route goes through: up, with a gateway, of the
-/// lowest metric -- an IPv4 gateway's first. Not a virtual one (a TUN,
-/// wintun's or another VPN's), as `ip_helper::default_interface` and
-/// sing-tun pick it: auto_route's 0/0 through wintun at metric 0 would
-/// win otherwise, its on-link route listed as a gateway of 0.0.0.0, and
-/// the TUN coming up would read as the network moving. An unspecified
-/// gateway is none.
-fn default(mut adapters: Vec<Adapter>) -> Option<Adapter> {
+/// The adapter the default route goes through: prefer the LUID selected from
+/// the real IPv4/IPv6 default route table (`ip_helper::default_interface_any`,
+/// ranked by `route.Metric + ip.Metric`) so virtual L2 Ethernet adapters
+/// (`IF_TYPE_ETHERNET_CSMACD`) with a lower interface metric do not shadow the
+/// physical default-route interface. Fall back to the gateway + lowest
+/// interface metric heuristic only when no route LUID matches.
+fn default(mut adapters: Vec<Adapter>, route_luid: Option<u64>) -> Option<Adapter> {
     for a in &mut adapters {
         a.gateways.retain(|g| !g.is_unspecified());
+    }
+    if let Some(luid) = route_luid {
+        if let Some(pos) = adapters.iter().position(|a| {
+            a.luid == luid
+                && a.if_type != IF_TYPE_SOFTWARE_LOOPBACK
+                && a.if_type != IF_TYPE_PROP_VIRTUAL
+        }) {
+            return Some(adapters.swap_remove(pos));
+        }
     }
     adapters
         .into_iter()
@@ -182,8 +194,17 @@ fn adapters() -> std::io::Result<Vec<Adapter>> {
             guid: unsafe { std::ffi::CStr::from_ptr(a.AdapterName as *const std::ffi::c_char) }
                 .to_string_lossy()
                 .into_owned(),
+            // SAFETY: the union's fields are plain integers.
+            luid: unsafe { a.Luid.Value },
             // SAFETY: the union's fields are both plain integers.
-            index: unsafe { a.Anonymous1.Anonymous.IfIndex },
+            index: {
+                let v4 = unsafe { a.Anonymous1.Anonymous.IfIndex };
+                if v4 != 0 {
+                    v4
+                } else {
+                    a.Ipv6IfIndex
+                }
+            },
             mtu: a.Mtu,
             if_type: a.IfType,
             metric: (a.Ipv4Metric, a.Ipv6Metric),
@@ -291,10 +312,17 @@ fn wifi(guid: &str) -> Option<(Option<String>, Option<String>)> {
 mod tests {
     use super::*;
 
-    fn adapter(name: &str, if_type: u32, metric: (u32, u32), gateways: &[&str]) -> Adapter {
+    fn adapter(
+        name: &str,
+        luid: u64,
+        if_type: u32,
+        metric: (u32, u32),
+        gateways: &[&str],
+    ) -> Adapter {
         Adapter {
             name: name.into(),
             guid: String::new(),
+            luid,
             index: 1,
             mtu: 1500,
             if_type,
@@ -309,27 +337,77 @@ mod tests {
         let adapters = vec![
             adapter(
                 "Ethernet",
+                1,
                 IF_TYPE_ETHERNET_CSMACD,
                 (25, 25),
                 &["192.168.1.1"],
             ),
-            adapter("Wi-Fi", IF_TYPE_IEEE80211, (35, 35), &["10.0.0.1"]),
-            adapter("wintun", 53, (5, 5), &[]),
-            adapter("v6 only", IF_TYPE_ETHERNET_CSMACD, (1, 1), &["fe80::1"]),
+            adapter("Wi-Fi", 2, IF_TYPE_IEEE80211, (35, 35), &["10.0.0.1"]),
+            adapter("wintun", 3, 53, (5, 5), &[]),
+            adapter("v6 only", 4, IF_TYPE_ETHERNET_CSMACD, (1, 1), &["fe80::1"]),
         ];
-        assert_eq!(default(adapters).unwrap().name, "Ethernet");
+        assert_eq!(default(adapters, None).unwrap().name, "Ethernet");
 
         // auto_route's 0/0 through wintun, at metric 0, on-link: not the
         // default, nor is another VPN's adapter, nor an on-link gateway.
         let adapters = vec![
-            adapter("Wi-Fi", IF_TYPE_IEEE80211, (35, 35), &["10.0.0.1"]),
-            adapter("wintun", IF_TYPE_PROP_VIRTUAL, (0, 0), &["0.0.0.0", "::"]),
-            adapter("vpn", IF_TYPE_PROP_VIRTUAL, (1, 1), &["10.8.0.1"]),
-            adapter("on-link", IF_TYPE_ETHERNET_CSMACD, (2, 2), &["0.0.0.0"]),
+            adapter("Wi-Fi", 2, IF_TYPE_IEEE80211, (35, 35), &["10.0.0.1"]),
+            adapter(
+                "wintun",
+                3,
+                IF_TYPE_PROP_VIRTUAL,
+                (0, 0),
+                &["0.0.0.0", "::"],
+            ),
+            adapter("vpn", 4, IF_TYPE_PROP_VIRTUAL, (1, 1), &["10.8.0.1"]),
+            adapter("on-link", 5, IF_TYPE_ETHERNET_CSMACD, (2, 2), &["0.0.0.0"]),
         ];
-        assert_eq!(default(adapters).unwrap().name, "Wi-Fi");
+        assert_eq!(default(adapters, None).unwrap().name, "Wi-Fi");
         assert_eq!(kind(IF_TYPE_IEEE80211), NetworkType::Wifi);
         assert_eq!(kind(IF_TYPE_WWANPP2), NetworkType::Cellular);
         assert_eq!(kind(53), NetworkType::Other);
+    }
+
+    #[test]
+    fn route_luid_overrides_virtual_ethernet_with_lower_interface_metric() {
+        // A virtual L2 TAP Ethernet adapter (IF_TYPE_ETHERNET_CSMACD, not
+        // IF_TYPE_PROP_VIRTUAL) with a lower Ipv4Metric must not preempt the
+        // physical adapter that owns the winning default route.
+        let adapters = vec![
+            adapter(
+                "Virtual TAP Ethernet",
+                100,
+                IF_TYPE_ETHERNET_CSMACD,
+                (5, 5),
+                &["26.0.0.1"],
+            ),
+            adapter(
+                "Physical Ethernet",
+                200,
+                IF_TYPE_ETHERNET_CSMACD,
+                (25, 25),
+                &["192.168.1.1"],
+            ),
+        ];
+        assert_eq!(
+            default(adapters, Some(200)).unwrap().name,
+            "Physical Ethernet"
+        );
+
+        // A virtual adapter LUID is still ignored even if passed in.
+        let adapters = vec![
+            adapter("wintun", 300, IF_TYPE_PROP_VIRTUAL, (0, 0), &["10.0.0.1"]),
+            adapter(
+                "Physical Ethernet",
+                200,
+                IF_TYPE_ETHERNET_CSMACD,
+                (25, 25),
+                &["192.168.1.1"],
+            ),
+        ];
+        assert_eq!(
+            default(adapters, Some(300)).unwrap().name,
+            "Physical Ethernet"
+        );
     }
 }
