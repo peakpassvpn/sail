@@ -240,14 +240,25 @@ jobs:
           submodules: true
 
       - name: performance report regressions
-        run: python3 tools/perf/test_report.py
+        run: |
+          python3 tools/perf/test_report.py
+          python3 tools/perf/test_btier.py
+          python3 tools/perf/test_finite.py
 
       # Nothing with local paths, run logs or evidence reaches the public repository.
       - name: commit guard regressions
         run: python3 tools/test-sensitive-check.py
 
+      - name: FFI ABI checker regressions
+        run: python3 tools/test-ffi-abi-check.py
+
+      - name: release script regressions
+        run: scripts/release/test-commit-hash.sh
+
       - name: upstream report regression
-        run: python3 tools/upstream-watch/test-report.py
+        run: |
+          python3 tools/upstream-watch/test-report.py
+          python3 tools/upstream-watch/test_pins.py
 
       - name: sensitive (tracked files, commits, and PR metadata)
         env:
