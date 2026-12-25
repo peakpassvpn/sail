@@ -49,11 +49,11 @@ sail_ffi = { package = "sail-ffi-fuzz", path = "ffi" }
 
 # The workspace's, kept identical by tools/fuzz-check.sh.
 [patch.crates-io]
-btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52" }
-btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "f29a74c7ea16d0a5c3a15be3bcf6b39f37f32f52" }
+btls = { git = "https://github.com/peakpassvpn/btls.git", rev = "0aa34415207bf2e425409479dc5e78dd8e1cfc6a" }
+btls-sys = { git = "https://github.com/peakpassvpn/btls.git", rev = "0aa34415207bf2e425409479dc5e78dd8e1cfc6a" }
 # One revision for both; FORK.md there says what each carries.
-quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
-quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "9cd83d327a3b28c3aa7926e625f98f7a7148bd4e" }
+quinn = { git = "https://github.com/peakpassvpn/quinn.git", rev = "f26d16bf7845516cd0d6683dff9197c5ab51edea" }
+quinn-proto = { git = "https://github.com/peakpassvpn/quinn.git", rev = "f26d16bf7845516cd0d6683dff9197c5ab51edea" }
 
 [[bin]]
 name = "sniff_tls"

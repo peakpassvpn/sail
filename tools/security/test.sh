@@ -27,6 +27,7 @@ PYTHONPYCACHEPREFIX="$test_root/pycache" python3 -m py_compile "$script_dir/chec
 fixture="$test_root/fixture"
 mkdir -p \
   "$fixture/tools/security" \
+  "$fixture/quinn-btls" \
   "$fixture/sail" \
   "$fixture/sail-cli" \
   "$fixture/sail-ffi" \
@@ -38,6 +39,7 @@ mkdir -p \
   "$fixture/website/tools/config-extract"
 cp "$script_dir/check_sources.py" "$script_dir/policy.toml" "$fixture/tools/security/"
 cp "$repo_root/Cargo.toml" "$repo_root/Cargo.lock" "$fixture/"
+cp "$repo_root/quinn-btls/Cargo.toml" "$fixture/quinn-btls/"
 cp "$repo_root/sail/Cargo.toml" "$fixture/sail/"
 cp "$repo_root/sail-cli/Cargo.toml" "$fixture/sail-cli/"
 cp "$repo_root/sail-ffi/Cargo.toml" "$fixture/sail-ffi/"

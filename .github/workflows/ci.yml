@@ -547,7 +547,7 @@ jobs:
       # Sail/1 (sail#60) is experimental and off by default: its features
       # are turned on here, and in L2, for its tests to run.
       - name: libraries
-        run: cargo test --locked -p sail -p sail-netstack -p shadowsocks --features "$L1_FEATURES" --lib
+        run: cargo test --locked -p quinn-btls -p sail -p sail-netstack -p shadowsocks --features "$L1_FEATURES" --lib
 
       # muxcore's yamux against hashicorp/yamux, the reference
       # (scripts/yamux-peer): ignored in a plain run, and failing here
@@ -563,6 +563,9 @@ jobs:
           (cd scripts/yamux-peer && CGO_ENABLED=0 go build -o "$RUNNER_TEMP/yamux-peer" .)
           YAMUX_PEER="$RUNNER_TEMP/yamux-peer" cargo test --locked -p sail -p sail-netstack \
             --features "$L1_FEATURES" --lib yamux_interop -- --ignored
+
+      - name: quinn-btls integration tests
+        run: cargo test --locked -p quinn-btls --test '*'
 
       - name: sail-netstack's models
         run: cargo test --locked -p sail-netstack --test '*'
