@@ -23,7 +23,7 @@ standalone_manifests = [
 # Cargo.lock; branches, tags, abbreviated revisions, and floating HEADs fail.
 [[git]]
 url = "https://github.com/peakpassvpn/btls.git"
-rev = "0aa34415207bf2e425409479dc5e78dd8e1cfc6a"
+rev = "48dd9b96d6dd785c9bdba7a61a8710b62f506f77"
 
 [[git]]
 url = "https://github.com/peakpassvpn/quinn.git"
