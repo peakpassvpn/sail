@@ -124,7 +124,7 @@ fn acknowledged(socket: &socket2::Socket) -> io::Result<bool> {
     linux_acknowledged(&info)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn linux_acknowledged(info: &crate::net::tcp_info::TcpInfo) -> io::Result<bool> {
     // Without tcpi_notsent_bytes (Linux < 4.6) we cannot distinguish an ACK
     // from bytes still waiting to be sent.
@@ -211,6 +211,7 @@ mod tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
     fn linux_info_checks_unacked_unsent_and_returned_length() {
         let mut raw = [0u8; 148];
