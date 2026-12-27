@@ -138,6 +138,8 @@ Not every endpoint accepts every layer. Sail validates shared fields against the
 
 `selector` and `urltest` are sing-box's; the others are Sail extensions. These are regular outbounds with tags. Route rules can target them without knowing which concrete member ultimately carries the connection. Groups can also take members from [outbound providers](/sail/routing/#groups-and-providers).
 
+Sail's `smart` group uses online measurements rather than an offline machine-learning model: it ranks members by a moving average of live connect times and TLS/QUIC handshake-to-first-byte round trips, exponential failure penalties, `policy_priority` multipliers, `prefer_asn`, `tolerance` and low-weight recovery probes, while pinning each site to a working member (stored under salted hashes in `experimental.cache_file`, with no raw domain logs or CSV exports). When reading Clash YAML from `vernesong/mihomo` (OpenClash / ShellCrash), `type: smart`, `policy-priority`, `prefer-asn`, `tolerance`, `url`, `interval` and `timeout` lower to Sail's `smart` group; the fork's LightGBM and training-data fields (`uselightgbm`, `collectdata`, `sample-rate`, `strategy`, `lgbm-auto-update`, `lgbm-update-interval`, `lgbm-url` and `profile.smart-collector-size`) are ignored with a warning, and `Model.bin` inference, `smart_weight_data.csv` data collection and the `/group/{name}/weights`, `/group/weights`, `/cache/smart/flush`, `/connections/smart/{id}` and `/upgrade/lgbm` Clash API endpoints are not implemented.
+
 To dial one outbound's server through another, set `detour` on it. There is no separate chain type; Clash's `relay` group is not implemented.
 
 ## Transparent and virtual networking

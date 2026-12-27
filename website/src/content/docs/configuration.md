@@ -119,6 +119,10 @@ Server types are `local`, `hosts`, `udp`, `tcp`, `tls`, `quic`, `https`, `h3`, `
 
 `tls` servers use DNS over TLS (DoT) pipelining: concurrent queries normally share one TLS connection, and replies are matched by message ID even when they arrive out of order. Each configured server admits up to 64 queries at once and has at most 4 live connections, including older connections still finishing queries. Further queries wait within their normal DNS timeout. These limits are fixed, with no configuration fields. A late reply to a cancelled query is ignored and cannot answer a later query.
 
+### Fake-IP
+
+When using a `fakeip` server in JSON configurations, route client address queries (`"query_type": ["A", "AAAA", "HTTPS", "SVCB"]`) to the `fakeip` server in `dns.rules` and keep a real DNS server as `dns.final` (or configure `route.default_domain_resolver` / an `"outbound": "any"` DNS rule pointing to a real server). Sail's own lookups — including `direct` outbound dialing for domain-matched routes, remote rule-set or provider updates, and `POST /upgrade/ui` — skip DNS rules pointing to `fakeip` so they resolve real addresses; setting `dns.final` to `fakeip` without a real resolver for outbound lookups leaves Sail with no real upstream to ask and fails outbound resolution.
+
 ### Names on the local link (mDNS)
 
 An `mdns` server (`{ "type": "mdns", "tag": "lan", "interface": ["en0"] }`, every multicast interface when `interface` is empty) resolves `.local` names and the link-local reverse zones by multicast DNS. Off Apple's systems a `local` server does the same for those names on its own; on Apple's the system resolver does. A DNS rule's `preferred_by` names servers and matches the names they answer for themselves: a `hosts` server its entries, `local` its hosts file and the mDNS names, `mdns` the mDNS names.
@@ -169,7 +173,8 @@ The management API: `GET /api/v1` gives this build's version and features. Under
 A change to the users of an inbound that is not reloadable answers 422 (`unsupported`): change it with a reload.
 
 What the API changes is not written to the configuration: a reload or a restart goes by the file. An inbound added through the API and not in the file is removed by the next reload, so write it to the file as well. A user is 404 when no inbound has it.
- The Clash API, which dashboards use, is configured in `clash_api` or in sing-box's `experimental.clash_api`, not both.
+
+The Clash API, which dashboards use, is configured in `clash_api` or in sing-box's `experimental.clash_api`, not both. `GET /version` reports `"sail <version>"` (`meta: true`), while `POST /upgrade`, `/restart`, `/upgrade/geo` and `/configs/geo` are intentionally not served because the host or package manager updates and restarts Sail; dashboards such as MetaCubeXD that compare `/version` against `MetaCubeX/mihomo` releases will show an "Upgrade Core" prompt whose `POST /upgrade` call is unsupported and can be ignored. Initial dashboard downloads (when `external_ui` is empty) and `POST /upgrade/ui` connect through `external_ui_download_detour`, or when unset through the default outbound (`route.final`, or the first outbound) rather than `route.rules` — set `external_ui_download_detour` to a proxy group if the download URL is unreachable directly. Sail writes a `.sail-managed-ui` marker inside directories it populates and refuses to overwrite a non-empty `external_ui` directory that lacks that marker; clear manually copied files first (or create `.sail-managed-ui` inside the directory) to let `/upgrade/ui` manage it.
 
 ## Sail extensions
 

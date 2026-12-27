@@ -81,6 +81,14 @@ pub fn lower(doc: &mut Fields, out: &mut Lowered, warnings: &mut Vec<String>) ->
     if let Some(mark) = doc.int::<u32>("routing-mark")? {
         out.route.insert("default_mark".into(), json!(mark));
     }
+    for key in ["lgbm-auto-update", "lgbm-update-interval", "lgbm-url"] {
+        if doc.take(key).is_some() {
+            warnings.push(format!(
+                "{}: sail's smart group has no model; ignored",
+                doc.at(key)
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -184,6 +192,12 @@ fn profile(doc: &mut Fields, out: &mut Lowered, warnings: &mut Vec<String>) -> R
         Some(mut f) => {
             let selected = f.bool("store-selected")?.unwrap_or(true);
             let fake_ip = f.bool("store-fake-ip")?.unwrap_or(false);
+            if f.take("smart-collector-size").is_some() {
+                warnings.push(format!(
+                    "{}: sail's smart group has no model; ignored",
+                    f.at("smart-collector-size")
+                ));
+            }
             f.finish(&[], |_| false, warnings)?;
             (selected, fake_ip)
         }

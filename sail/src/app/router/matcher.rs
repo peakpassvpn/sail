@@ -34,6 +34,7 @@ pub(crate) struct Facts {
     ip_version: Option<u8>,
     network: Network,
     inbound: String,
+    outbound: String,
     user: Option<crate::user::UserRef>,
     /// The protocol sniffing found.
     protocol: Option<SniffedProtocol>,
@@ -92,6 +93,7 @@ impl Facts {
             ip_version: Self::ip_version_of(sess),
             network: sess.network,
             inbound: sess.inbound_tag.clone(),
+            outbound: sess.outbound_tag.clone(),
             user: sess.user.clone(),
             protocol: sess.sniffed_protocol,
             http: sess.sniffed_http.clone(),
@@ -131,6 +133,7 @@ impl Facts {
             ip_version,
             network,
             inbound: String::new(),
+            outbound: String::new(),
             user: None,
             protocol: None,
             http: None,
@@ -1065,6 +1068,7 @@ struct Parts {
     /// The mode wanted, and the instance's.
     clash_mode: Option<(String, crate::app::clash_mode::ClashMode)>,
     inbounds: Vec<String>,
+    outbounds: Vec<String>,
     ip_version: Option<u8>,
     networks: Vec<Network>,
     auth_users: Vec<String>,
@@ -1149,6 +1153,7 @@ pub(crate) struct Conditions {
 enum Item {
     ClashMode(String, crate::app::clash_mode::ClashMode),
     Inbounds(Box<[String]>),
+    Outbounds(Box<[String]>),
     IpVersion(u8),
     Networks(Box<[Network]>),
     AuthUsers(Box<[String]>),
@@ -1353,6 +1358,7 @@ impl Conditions {
         };
         let parts = Parts {
             inbounds: rule.inbound.to_vec(),
+            outbounds: rule.dns_outbound.to_vec(),
             ip_version,
             networks: rule
                 .network
@@ -1460,6 +1466,7 @@ impl Conditions {
             items.push(Item::ClashMode(wanted, mode));
         }
         list(p.inbounds, Item::Inbounds, &mut items);
+        list(p.outbounds, Item::Outbounds, &mut items);
         if let Some(v) = p.ip_version {
             items.push(Item::IpVersion(v));
         }
@@ -1744,6 +1751,11 @@ impl Conditions {
                     true
                 }
                 Item::Inbounds(v) => v.contains(&facts.inbound),
+                Item::Outbounds(v) => {
+                    !facts.outbound.is_empty()
+                        && v.iter()
+                            .any(|want| want == "any" || want == &facts.outbound)
+                }
                 Item::IpVersion(v) => facts.ip_version == Some(*v),
                 Item::Networks(v) => v.contains(&facts.network()),
                 Item::AuthUsers(v) => facts

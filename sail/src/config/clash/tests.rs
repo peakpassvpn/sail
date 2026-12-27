@@ -3213,7 +3213,12 @@ fn the_profile_is_sing_box_s_cache_file() {
 #[test]
 fn the_forks_smart_groups_are_sail_s() {
     let config = load(
-        "proxies:\n\
+        "lgbm-auto-update: true\n\
+         lgbm-update-interval: 72\n\
+         lgbm-url: https://example.com/Model.bin\n\
+         profile:\n\
+         \x20 smart-collector-size: 100\n\
+         proxies:\n\
          \x20 - { name: hk, type: socks5, server: 127.0.0.1, port: 1080 }\n\
          \x20 - { name: us, type: socks5, server: 127.0.0.1, port: 1081 }\n\
          proxy-groups:\n\
@@ -3250,6 +3255,21 @@ fn the_forks_smart_groups_are_sail_s() {
                 .warnings
                 .iter()
                 .any(|w| w.contains(&format!("proxy-groups[0].{}", field))),
+            "{}: {:?}",
+            field,
+            config.warnings
+        );
+    }
+    for field in [
+        "lgbm-auto-update",
+        "lgbm-update-interval",
+        "lgbm-url",
+        "profile.smart-collector-size",
+    ] {
+        assert!(
+            config.warnings.iter().any(|w| {
+                w.contains(field) && w.contains("sail's smart group has no model; ignored")
+            }),
             "{}: {:?}",
             field,
             config.warnings

@@ -184,7 +184,6 @@ impl DnsClient {
             };
             rules.push(Rule {
                 matcher,
-                outbounds: rule.outbound.clone(),
                 response: rule.match_response.clone(),
                 invert: rule.invert,
                 ip_match_all: rule.ip_match_all,
@@ -285,6 +284,7 @@ impl DnsClient {
         Session {
             destination: SocksAddr::Domain(host.to_string(), 0),
             inbound_tag: ctx.inbound.clone().unwrap_or_default(),
+            outbound_tag: ctx.outbound.clone().unwrap_or_default(),
             user: ctx.user.clone(),
             neighbor: ctx.neighbor.clone(),
             owner: ctx.owner.clone(),
@@ -335,16 +335,7 @@ impl DnsClient {
         }
     }
 
-    /// Whether the rule is for the outbound `ctx` dials for.
-    fn for_outbound(rule: &Rule, ctx: &LookupContext) -> bool {
-        rule.outbounds.is_empty()
-            || ctx
-                .outbound
-                .as_ref()
-                .is_some_and(|o| rule.outbounds.contains(o))
-    }
-
-    fn is_fake_ip(&self, tag: &str) -> bool {
+    pub(super) fn is_fake_ip(&self, tag: &str) -> bool {
         self.servers
             .get(tag)
             .is_some_and(|s| matches!(s.kind, Kind::FakeIp(_)))
@@ -383,9 +374,6 @@ impl DnsClient {
         let mut options = QueryOptions::of_lookup(&ctx.options);
         options.for_instance = !fake_ip;
         for (i, rule) in self.rules.iter().enumerate() {
-            if !Self::for_outbound(rule, ctx) {
-                continue;
-            }
             if let RuleAction::Route { server, .. } = &rule.action {
                 if !fake_ip && self.is_fake_ip(server) {
                     continue;
@@ -517,6 +505,14 @@ impl DnsClient {
             return self
                 .act(won, self.responds_with(won, &ev), &options, &q)
                 .await;
+        }
+        if !fake_ip && self.is_fake_ip(&self.final_server) {
+            return Err(anyhow!(
+                "dns.final [{}] is the fakeip server, which cannot resolve names for outbounds; \
+                 route address queries to fakeip in dns.rules with a real server as dns.final, \
+                 or set route.default_domain_resolver",
+                self.final_server
+            ));
         }
         self.resolve(&self.final_server, request, &options)
             .await
@@ -732,11 +728,7 @@ impl DnsClient {
     fn rule_strategy(&self, host: &str, ty: RecordType, ctx: &LookupContext) -> RuleStrategy {
         let facts = self.facts(host, ty, ctx, None);
         for rule in &self.rules {
-            if rule.response.is_some()
-                || rule.nested_responses
-                || !Self::for_outbound(rule, ctx)
-                || !rule.matcher.matches(&facts)
-            {
+            if rule.response.is_some() || rule.nested_responses || !rule.matcher.matches(&facts) {
                 continue;
             }
             match &rule.action {
@@ -761,9 +753,6 @@ impl DnsClient {
         let facts = self.facts(host, ty, ctx, None);
         let mut servers = Vec::new();
         for rule in &self.rules {
-            if !Self::for_outbound(rule, ctx) {
-                continue;
-            }
             // A rule on a response may match it or not.
             let surely = rule.response.is_none() && !rule.nested_responses;
             if surely && !rule.matcher.matches(&facts) {
@@ -783,7 +772,9 @@ impl DnsClient {
                 _ => {}
             }
         }
-        servers.push(self.final_server.clone());
+        if !self.is_fake_ip(&self.final_server) {
+            servers.push(self.final_server.clone());
+        }
         Reach { servers }
     }
 

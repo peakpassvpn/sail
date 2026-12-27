@@ -1022,8 +1022,7 @@ pub struct DnsRule {
     /// cellular carrier, its MCC and MNC as 5 or 6 digits; only off Wi-Fi.
     #[serde(default, with = "listable", skip_serializing_if = "Vec::is_empty")]
     pub network_mcc_mnc: Vec<String>,
-    /// Tags of the outbounds that dial the name; of the rule itself, not
-    /// of a rule a logical one combines.
+    /// Tags of the outbounds that dial the name, or `"any"`.
     #[serde(default, with = "listable", skip_serializing_if = "Vec::is_empty")]
     pub outbound: Vec<String>,
     /// Tags of rule-sets, any of whose rules matching matches. Their
@@ -1332,6 +1331,7 @@ impl DnsRule {
             preferred_by: self.preferred_by.clone().into(),
             clash_mode: self.clash_mode.clone(),
             inbound: self.inbound.clone().into(),
+            dns_outbound: self.outbound.clone().into(),
             ip_version: self.ip_version,
             network: self.network.clone().into(),
             auth_user: self.auth_user.clone().into(),
@@ -1623,7 +1623,6 @@ impl DnsRule {
             ("action", self.action.is_some()),
             ("server", self.server.is_some()),
             ("strategy", self.strategy.is_some()),
-            ("outbound", !self.outbound.is_empty()),
             ("tag", self.tag.is_some()),
             ("rcode", self.rcode.is_some()),
             ("race", self.race),
@@ -2438,6 +2437,10 @@ pub struct Rule {
     /// Tags of the inbounds a connection came in through.
     #[serde(default, skip_serializing_if = "List::is_empty")]
     pub inbound: List<String>,
+    /// Tags of the outbounds a DNS lookup dials for, or `"any"`: set only
+    /// when lowering a [`DnsRule`] into [`Rule`] conditions.
+    #[serde(skip)]
+    pub(crate) dns_outbound: List<String>,
     /// 4 or 6: the family of the destination address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_version: Option<u8>,
@@ -3020,6 +3023,7 @@ impl Rule {
             ("preferred_by", !self.preferred_by.is_empty()),
             ("clash_mode", self.clash_mode.is_some()),
             ("inbound", !self.inbound.is_empty()),
+            ("outbound", !self.dns_outbound.is_empty()),
             ("ip_version", self.ip_version.is_some()),
             ("network", !self.network.is_empty()),
             ("auth_user", !self.auth_user.is_empty()),
@@ -3717,11 +3721,23 @@ impl Config {
         self.check_reality()?;
         // The DNS servers named elsewhere.
         let dns_servers = self.dns.server_tags();
+        let fake_ip = self
+            .dns
+            .servers
+            .iter()
+            .find(|s| s.kind == "fakeip")
+            .map(|s| s.tag.as_str());
         let dns_server = |field: &str, tag: &str| -> Result<()> {
-            if dns_servers.contains(tag) {
-                Ok(())
-            } else {
+            if !dns_servers.contains(tag) {
                 Err(anyhow!("{}: dns server [{}] does not exist", field, tag))
+            } else if fake_ip == Some(tag) {
+                Err(anyhow!(
+                    "{}: [{}] is the fakeip server, whose answers are not the name's",
+                    field,
+                    tag
+                ))
+            } else {
+                Ok(())
             }
         };
         if let Some(resolver) = &self.route.default_domain_resolver {

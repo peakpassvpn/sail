@@ -24,9 +24,9 @@ struct Asked {
 
 /// A DNS rule, compiled.
 struct Rule {
-    /// The domain, inbound and user conditions, as a routing rule has them.
+    /// The domain, inbound, outbound and user conditions, as a routing rule
+    /// has them.
     matcher: crate::app::router::matcher::Matcher,
-    outbounds: Vec<String>,
     /// The evaluated response it matches, whose addresses and code the
     /// matcher sees.
     response: Option<crate::config::model::ResponseRef>,
