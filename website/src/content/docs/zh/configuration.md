@@ -119,6 +119,10 @@ sing-box 的 `ntp` 段会被读取：测得的时间用于各协议的时间校�
 
 `tls` 服务器使用 DNS over TLS（DoT）流水线：并发查询通常共用一条 TLS 连接，应答按消息 ID 匹配，可以乱序返回。每个配置的服务器最多同时处理 64 个查询、保持 4 条活动连接，仍在完成旧查询的连接也计入上限。超过上限的查询会等待，等待时间计入正常的 DNS 超时。这些上限固定，没有对应的配置字段。已取消查询的迟到应答会被忽略，不会误配给后续查询。
 
+### Fake-IP
+
+在 JSON 配置中使用 `fakeip` 服务器时，应在 `dns.rules` 中将客户端地址查询（`"query_type": ["A", "AAAA", "HTTPS", "SVCB"]`）指向 `fakeip` 服务器，并将 `dns.final` 设为真实上游 DNS 服务器（或设置 `route.default_domain_resolver` / 指向真实服务器的 `"outbound": "any"` DNS 规则）。Sail 自身的域名解析（包括命中域名规则后走 `direct` 出站的拨号、远程规则集/提供者下载以及 `POST /upgrade/ui`）都会跳过指向 `fakeip` 的规则以解析真实地址；若把 `dns.final` 设为 `fakeip` 且未给自身出站配置真实解析器，出站解析将因无真实上游可查而报错失败。
+
 ### 本地链路上的名字（mDNS）
 
 `mdns` 服务器（`{ "type": "mdns", "tag": "lan", "interface": ["en0"] }`，`interface` 为空时用所有支持组播的网卡）以组播 DNS 解析 `.local` 名字和链路本地的反向区。非 Apple 系统上，`local` 服务器遇到这些名字也会自己走 mDNS；Apple 系统上交给系统解析器。DNS 规则的 `preferred_by` 列出服务器，匹配它们自己能回答的名字：`hosts` 服务器的条目，`local` 的 hosts 文件与 mDNS 名字，`mdns` 的 mDNS 名字。
@@ -169,7 +173,8 @@ sing-box 的 `ntp` 段会被读取：测得的时间用于各协议的时间校�
 对不可热更新的入站修改用户，返回 422（`unsupported`）：请改配置文件后重载。
 
 经 API 做的修改不写回配置文件：重载或重启以文件为准。经 API 增加、而配置文件里没有的入站，会在下一次重载时被移除，所以要同时写进配置文件。没有入站包含的用户返回 404。
-供面板使用的 Clash API 写在 `clash_api` 或 sing-box 的 `experimental.clash_api` 中，二者只能选一。
+
+供面板使用的 Clash API 写在 `clash_api` 或 sing-box 的 `experimental.clash_api` 中，二者只能选一。`GET /version` 返回 `"sail <version>"`（`meta: true`），而 `POST /upgrade`、`/restart`、`/upgrade/geo` 和 `/configs/geo` 按设计不提供，由宿主程序或包管理器负责更新与重启 Sail；因此像 MetaCubeXD 这类拿 `/version` 与 `MetaCubeX/mihomo` 版本对比的面板会常驻显示“内核升级（Upgrade Core）”提示，点击触发的 `POST /upgrade` 不受支持，忽略即可。首次自动下载面板（`external_ui` 目录为空时）与 `POST /upgrade/ui` 走 `external_ui_download_detour` 指定的出站，未设置时走默认出站（`route.final` 或第一个出站）而非匹配 `route.rules`——若默认出站无法直连下载源，请将 `external_ui_download_detour` 设为代理组。Sail 会在其下载生成的面板目录内写入 `.sail-managed-ui` 标记文件，并拒绝覆盖缺少该标记的非空目录；若此前通过 SSH 手动拷入过面板文件，需先清空目录（或在目录内创建 `.sail-managed-ui`）后再交由 `/upgrade/ui` 托管。
 
 ## Sail 扩展
 

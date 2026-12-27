@@ -1519,6 +1519,12 @@ impl DnsClient {
         if let Ok(ip) = host.parse::<IpAddr>() {
             return Ok(vec![ip]);
         }
+        if self.is_fake_ip(&resolver.server) {
+            return Err(anyhow!(
+                "domain_resolver [{}] is the fakeip server, whose answers are not the name's",
+                resolver.server
+            ));
+        }
         let options = QueryOptions::of_resolver(resolver);
         let strategy = resolver.strategy.unwrap_or(self.strategy);
         self.lookup_by(host, strategy, By::Server(&resolver.server, &options))

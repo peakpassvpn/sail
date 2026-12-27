@@ -669,6 +669,125 @@ mod tests {
             client.lookup_dial("nas.home.arpa", &dial).await.unwrap(),
             ips(&["fd00::2"])
         );
+
+        // `outbound: "any"` matches any outbound lookup, supports `invert`,
+        // and works inside `logical` DNS rules.
+        let any_client = with_rules(serde_json::json!([
+            { "outbound": "any", "server": "home" }
+        ]))
+        .unwrap();
+        assert_eq!(
+            any_client
+                .lookup_dial(
+                    "nas.home.arpa",
+                    &crate::net::dial::ResolveSpec {
+                        outbound: Some("direct".into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            ips(&["192.168.1.2", "fd00::2"])
+        );
+        assert_eq!(
+            any_client
+                .lookup_dial("nas.home.arpa", &crate::net::dial::ResolveSpec::default())
+                .await
+                .unwrap(),
+            ips(&["203.0.113.9"])
+        );
+
+        let logical_client = with_rules(serde_json::json!([
+            {
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "outbound": "any", "invert": true },
+                    { "query_type": ["A", "AAAA"] }
+                ],
+                "server": "home"
+            }
+        ]))
+        .unwrap();
+        assert_eq!(
+            logical_client
+                .lookup_dial(
+                    "nas.home.arpa",
+                    &crate::net::dial::ResolveSpec {
+                        outbound: Some("direct".into()),
+                        ..Default::default()
+                    }
+                )
+                .await
+                .unwrap(),
+            ips(&["203.0.113.9"])
+        );
+        assert_eq!(
+            logical_client
+                .lookup_dial("nas.home.arpa", &crate::net::dial::ResolveSpec::default())
+                .await
+                .unwrap(),
+            ips(&["192.168.1.2", "fd00::2"])
+        );
+
+        // `dns.final` pointing to `fakeip` refuses internal/outbound lookups
+        // unless an earlier rule (such as `outbound: "any"`) or a real
+        // `domain_resolver` resolves them; `domain_resolver` itself cannot
+        // name the `fakeip` server.
+        let fake_final_err = crate::config::Config::from_json(
+            &serde_json::json!({
+                "dns": {
+                    "servers": [
+                        { "type": "hosts", "tag": "hosts",
+                          "predefined": { "lan.example": "192.168.1.9" } },
+                        { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+                    ],
+                    "final": "fake"
+                },
+                "route": { "default_domain_resolver": "fake" }
+            })
+            .to_string(),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            fake_final_err.contains("is the fakeip server"),
+            "{}",
+            fake_final_err
+        );
+
+        let fake_final_cfg = crate::config::Config::from_json(
+            &serde_json::json!({
+                "dns": {
+                    "servers": [
+                        { "type": "hosts", "tag": "hosts",
+                          "predefined": { "lan.example": "192.168.1.9" } },
+                        { "type": "fakeip", "tag": "fake", "inet4_range": "198.18.0.0/15" }
+                    ],
+                    "final": "fake"
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let fake_final_client =
+            DnsClient::new(&fake_final_cfg.dns, Default::default(), &Default::default()).unwrap();
+        let err = fake_final_client
+            .lookup_dial(
+                "lan.example",
+                &crate::net::dial::ResolveSpec {
+                    outbound: Some("direct".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("dns.final [fake] is the fakeip server"),
+            "{}",
+            err
+        );
     }
 
     fn loops(config: serde_json::Value) -> anyhow::Result<()> {
@@ -747,6 +866,11 @@ mod tests {
         // default one.
         loops(config(
             serde_json::json!({ "rules": [{ "outbound": "proxy", "server": "local" }] }),
+            serde_json::json!({}),
+        ))
+        .unwrap();
+        loops(config(
+            serde_json::json!({ "rules": [{ "outbound": "any", "server": "local" }] }),
             serde_json::json!({}),
         ))
         .unwrap();

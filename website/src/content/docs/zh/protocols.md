@@ -138,6 +138,8 @@ sing-box 的 HTTP/2 传输（`transport` 类型 `http`）按设计拒绝，请�
 
 `selector` 和 `urltest` 来自 sing-box，其余是 Sail 扩展。它们都是带标签的普通出站。路由规则只需指向组标签，不必知道最终由哪个成员承载连接。策略组还可以从[出站提供者](/sail/zh/routing/#策略组与提供者)获取成员。
 
+Sail 的 `smart` 组采用在线实测评分而非离线机器学习模型：根据真实连接的建连耗时、TLS/QUIC 握手到首字节往返时延的指数滑动平均、连续失败指数惩罚、`policy_priority` 权重因子、`prefer_asn`、`tolerance` 以及低权重恢复探测为成员排序，并将站点固定到表现良好的成员（启用 `experimental.cache_file` 时仅保存加盐哈希后的站点键，不记录明文域名或导出 CSV）。读取 `vernesong/mihomo`（OpenClash / ShellCrash）的 Clash YAML 时，`type: smart`、`policy-priority`、`prefer-asn`、`tolerance`、`url`、`interval` 和 `timeout` 会转换为 Sail 的 `smart` 组；该分支的 LightGBM 模型与样本采集字段（`uselightgbm`、`collectdata`、`sample-rate`、`strategy`、`lgbm-auto-update`、`lgbm-update-interval`、`lgbm-url` 与 `profile.smart-collector-size`）会给出告警并忽略，不实现 `Model.bin` 推理、`smart_weight_data.csv` 数据采集以及 `/group/{name}/weights`、`/group/weights`、`/cache/smart/flush`、`/connections/smart/{id}`、`/upgrade/lgbm` 等 Clash API 端点。
+
 要让一个出站经另一个出站连接其服务器，在它上面设置 `detour`。没有单独的链式类型；Clash 的 `relay` 组尚未实现。
 
 ## 透明代理与虚拟网络
