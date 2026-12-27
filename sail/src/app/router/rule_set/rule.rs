@@ -186,6 +186,7 @@ fn conditions(parts: Parts, path: &str, env: &RuntimeEnv) -> Result<Conditions> 
         ip_ranges: parts.ip_ranges,
         source_ip_ranges: parts.source_ip_ranges,
         query_types: parts.query_types,
+        ..Extras::default()
     };
     let mut ctx = Context {
         env,
