@@ -81,15 +81,18 @@ fn kernel_name(fd: RawFd) -> std::io::Result<String> {
 
 #[cfg(target_vendor = "apple")]
 fn kernel_name(fd: RawFd) -> std::io::Result<String> {
-    // Darwin's public utun socket option (net/if_utun.h).
+    // Darwin's utun kernel-control socket constants (sys/sys_domain.h, net/if_utun.h).
+    const SYSPROTO_CONTROL: libc::c_int = 2;
     const UTUN_OPT_IFNAME: libc::c_int = 2;
+    #[cfg(target_os = "macos")]
+    const _: () = assert!(SYSPROTO_CONTROL == libc::SYSPROTO_CONTROL);
     let mut name = [0 as libc::c_char; libc::IFNAMSIZ];
     let mut length = name.len() as libc::socklen_t;
     // SAFETY: name and length are live output buffers of the advertised size.
     if unsafe {
         libc::getsockopt(
             fd,
-            libc::SYSPROTO_CONTROL,
+            SYSPROTO_CONTROL,
             UTUN_OPT_IFNAME,
             name.as_mut_ptr().cast(),
             &mut length,
