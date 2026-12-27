@@ -138,8 +138,8 @@ impl DnsClient {
             .collect();
         for (i, rule) in expanded.iter() {
             let (i, rule) = (*i, rule.as_ref());
-            let matcher = crate::app::router::matcher::Matcher::at(
-                &rule.conditions(),
+            let matcher = crate::app::router::matcher::Matcher::at_dns(
+                rule,
                 &format!("dns.rules[{}]", i),
                 env,
                 rule_sets,
