@@ -1331,7 +1331,6 @@ impl DnsRule {
             preferred_by: self.preferred_by.clone().into(),
             clash_mode: self.clash_mode.clone(),
             inbound: self.inbound.clone().into(),
-            dns_outbound: self.outbound.clone().into(),
             ip_version: self.ip_version,
             network: self.network.clone().into(),
             auth_user: self.auth_user.clone().into(),
@@ -2437,10 +2436,6 @@ pub struct Rule {
     /// Tags of the inbounds a connection came in through.
     #[serde(default, skip_serializing_if = "List::is_empty")]
     pub inbound: List<String>,
-    /// Tags of the outbounds a DNS lookup dials for, or `"any"`: set only
-    /// when lowering a [`DnsRule`] into [`Rule`] conditions.
-    #[serde(skip)]
-    pub(crate) dns_outbound: List<String>,
     /// 4 or 6: the family of the destination address.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ip_version: Option<u8>,
@@ -3023,7 +3018,6 @@ impl Rule {
             ("preferred_by", !self.preferred_by.is_empty()),
             ("clash_mode", self.clash_mode.is_some()),
             ("inbound", !self.inbound.is_empty()),
-            ("outbound", !self.dns_outbound.is_empty()),
             ("ip_version", self.ip_version.is_some()),
             ("network", !self.network.is_empty()),
             ("auth_user", !self.auth_user.is_empty()),

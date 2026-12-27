@@ -826,6 +826,7 @@ pub(crate) struct Extras {
     pub ip_ranges: Option<Vec<(IpAddr, IpAddr)>>,
     pub source_ip_ranges: Option<Vec<(IpAddr, IpAddr)>>,
     pub query_types: Vec<u16>,
+    pub outbounds: Vec<String>,
 }
 
 /// `field` of the rule at `path`, as errors name it.
@@ -909,17 +910,38 @@ impl Condition {
     /// Compiles the conditions of `rule`, found at `path`, and of the
     /// rules nested in it.
     pub(crate) fn compile(rule: &model::Rule, path: &str, ctx: &mut Context) -> Result<Self> {
-        Self::compile_at(rule, path, ctx, 0)
+        Self::compile_at(rule, None, path, ctx, 0)
     }
 
-    fn compile_at(rule: &model::Rule, path: &str, ctx: &mut Context, depth: usize) -> Result<Self> {
+    /// Compiles the conditions of the DNS rule `dns`, lowered to `rule`,
+    /// found at `path`, preserving each nested DNS rule's `outbound` match
+    /// list without adding fields to [`model::Rule`].
+    pub(crate) fn compile_dns(
+        dns: &model::DnsRule,
+        rule: &model::Rule,
+        path: &str,
+        ctx: &mut Context,
+    ) -> Result<Self> {
+        Self::compile_at(rule, Some(dns), path, ctx, 0)
+    }
+
+    fn compile_at(
+        rule: &model::Rule,
+        dns: Option<&model::DnsRule>,
+        path: &str,
+        ctx: &mut Context,
+        depth: usize,
+    ) -> Result<Self> {
         if depth > MAX_DEPTH {
             return Err(anyhow!("{}: logical rules nested too deep", path));
         }
         match rule.kind {
             RuleType::Default => Ok(Condition::Default(Box::new(Conditions::compile(
                 rule,
-                Extras::default(),
+                Extras {
+                    outbounds: dns.map(|d| d.outbound.clone()).unwrap_or_default(),
+                    ..Extras::default()
+                },
                 path,
                 ctx,
             )?))),
@@ -937,7 +959,13 @@ impl Condition {
                     .iter()
                     .enumerate()
                     .map(|(i, r)| {
-                        Self::compile_at(r, &at(path, &format!("rules[{}]", i)), ctx, depth + 1)
+                        Self::compile_at(
+                            r,
+                            dns.and_then(|d| d.rules.get(i)),
+                            &at(path, &format!("rules[{}]", i)),
+                            ctx,
+                            depth + 1,
+                        )
                     })
                     .collect::<Result<_>>()?;
                 Ok(Condition::Logical(Box::new(Logical {
@@ -1358,7 +1386,7 @@ impl Conditions {
         };
         let parts = Parts {
             inbounds: rule.inbound.to_vec(),
-            outbounds: rule.dns_outbound.to_vec(),
+            outbounds: extras.outbounds,
             ip_version,
             networks: rule
                 .network
@@ -1894,6 +1922,17 @@ impl Matcher {
     ) -> Result<Self> {
         let mut ctx = Context { env, rule_sets };
         Condition::compile(rule, path, &mut ctx).map(Matcher)
+    }
+
+    /// Compiles the conditions of the DNS rule `rule`, found at `path`.
+    pub fn at_dns(
+        rule: &model::DnsRule,
+        path: &str,
+        env: &RuntimeEnv,
+        rule_sets: &super::rule_set::RuleSets,
+    ) -> Result<Self> {
+        let mut ctx = Context { env, rule_sets };
+        Condition::compile_dns(rule, &rule.conditions(), path, &mut ctx).map(Matcher)
     }
 
     pub fn matches(&self, facts: &Facts) -> bool {
