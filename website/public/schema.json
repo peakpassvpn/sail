@@ -1889,7 +1889,7 @@
        }
       }
      ],
-     "description": "Tags of the outbounds that dial the name; of the rule itself, not of a rule a logical one combines.",
+     "description": "Tags of the outbounds that dial the name, or `\"any\"`.",
      "deprecated": true
     },
     "rule_set_ip_cidr_accept_empty": {
@@ -2566,7 +2566,7 @@
        }
       }
      ],
-     "description": "Tags of the outbounds that dial the name; of the rule itself, not of a rule a logical one combines.",
+     "description": "Tags of the outbounds that dial the name, or `\"any\"`.",
      "deprecated": true
     },
     "rule_set_ip_cidr_accept_empty": {
