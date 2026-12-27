@@ -662,7 +662,7 @@ Rust: [`DnsRule`](https://github.com/peakpassvpn/sail/blob/master/sail/src/confi
 | `response_ns` | listable-string | `[]` | Supported | Records the response has among its name servers. |
 | `response_extra` | listable-string | `[]` | Supported | Records the response has among its additional records. |
 | `invert` | bool | `false` | Supported | — |
-| `outbound` | listable-string | `[]` | Supported (deprecated in sing-box) | Tags of the outbounds that dial the name; of the rule itself, not of a rule a logical one combines. |
+| `outbound` | listable-string | `[]` | Supported (deprecated in sing-box) | Tags of the outbounds that dial the name, or `"any"`. |
 | `rule_set_ip_cidr_accept_empty` | bool | — | Error: A condition sail does not match: the rule would match otherwise (deprecated in sing-box) | — |
 | `action` | string, one of `route`, `evaluate`, `respond`, `route-options`, `reject`, `predefined` | unset | Supported | `route` when unset. |
 | `geosite` | string or array of string | `[]` | sail extension | A sail extension, as in a routing rule. |

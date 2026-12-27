@@ -662,7 +662,7 @@ Rust 定义：[`DnsRule`](https://github.com/peakpassvpn/sail/blob/master/sail/s
 | `response_ns` | listable-string | `[]` | 支持 | Records the response has among its name servers. |
 | `response_extra` | listable-string | `[]` | 支持 | Records the response has among its additional records. |
 | `invert` | bool | `false` | 支持 | — |
-| `outbound` | listable-string | `[]` | 支持 (sing-box 已弃用) | Tags of the outbounds that dial the name; of the rule itself, not of a rule a logical one combines. |
+| `outbound` | listable-string | `[]` | 支持 (sing-box 已弃用) | Tags of the outbounds that dial the name, or `"any"`. |
 | `rule_set_ip_cidr_accept_empty` | bool | — | 报错：A condition sail does not match: the rule would match otherwise (sing-box 已弃用) | — |
 | `action` | string, 取值 `route`, `evaluate`, `respond`, `route-options`, `reject`, `predefined` | 未设置 | 支持 | `route` when unset. |
 | `geosite` | string 或 数组，元素为 string | `[]` | sail 扩展 | A sail extension, as in a routing rule. |
