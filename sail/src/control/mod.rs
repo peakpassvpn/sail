@@ -440,20 +440,27 @@ pub fn resident_memory() -> u64 {
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
-        // SAFETY: `info` is as large as the call is told it is.
-        let read = unsafe {
-            libc::proc_pidinfo(
-                libc::getpid(),
-                libc::PROC_PIDTASKINFO,
-                0,
-                &mut info as *mut _ as *mut libc::c_void,
-                size,
+        extern "C" {
+            static mach_task_self_: libc::mach_port_t;
+        }
+        const _: () = assert!(
+            std::mem::align_of::<libc::mach_task_basic_info_data_t>()
+                >= std::mem::align_of::<libc::integer_t>()
+        );
+        // SAFETY: mach_task_basic_info_data_t is a plain-old-data C struct.
+        let mut info: libc::mach_task_basic_info_data_t = unsafe { std::mem::zeroed() };
+        let mut count = libc::MACH_TASK_BASIC_INFO_COUNT;
+        // SAFETY: `info` is aligned for `integer_t` and sized to `MACH_TASK_BASIC_INFO_COUNT`.
+        let kr = unsafe {
+            libc::task_info(
+                mach_task_self_,
+                libc::MACH_TASK_BASIC_INFO,
+                (&raw mut info).cast::<libc::integer_t>(),
+                &mut count,
             )
         };
-        if read == size {
-            info.pti_resident_size
+        if kr == libc::KERN_SUCCESS && count >= libc::MACH_TASK_BASIC_INFO_COUNT {
+            info.resident_size
         } else {
             0
         }
@@ -1306,5 +1313,16 @@ mod tests {
         assert_eq!(kept[0].delay, Some(Duration::from_millis(4)));
         assert_eq!(kept.last().unwrap().delay, None);
         assert!(delays.of("b").is_empty());
+    }
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
+    #[test]
+    fn resident_memory_reports_current_process_bytes() {
+        assert!(resident_memory() > 0);
     }
 }
