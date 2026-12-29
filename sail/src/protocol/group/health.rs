@@ -513,15 +513,18 @@ impl Checker {
             );
         }
         let snapshot = self.members.load();
-        if self.every_tested_down(&snapshot) {
+        let all_down = {
+            let standings = self.standings.lock().unwrap_or_else(|e| e.into_inner());
+            Self::every_tested_down(&snapshot, &standings)
+        };
+        if all_down {
             self.all_down.store(true, Ordering::Relaxed);
         }
         self.retest();
         was_up
     }
 
-    fn every_tested_down(&self, snapshot: &Snapshot) -> bool {
-        let standings = self.standings.lock().unwrap_or_else(|e| e.into_inner());
+    fn every_tested_down(snapshot: &Snapshot, standings: &HashMap<MemberKey, Standing>) -> bool {
         let mut any_tested = false;
         for m in &snapshot.members {
             if m.handler.is_pass() || !is_tested(&m.handler) {
@@ -553,12 +556,14 @@ impl Checker {
         if !tested {
             return;
         }
-        Self::count(
-            &mut self.standings.lock().unwrap_or_else(|e| e.into_inner()),
-            self.debounce,
-            member,
-            latency.is_some(),
-        );
+        {
+            let mut standings = self.standings.lock().unwrap_or_else(|e| e.into_inner());
+            Self::count(&mut standings, self.debounce, member, latency.is_some());
+            self.all_down.store(
+                Self::every_tested_down(&snapshot, &standings),
+                Ordering::Relaxed,
+            );
+        }
         self.latencies.update(|tested| {
             let new = Tested { latency, at };
             tested.insert(member.clone(), new) != Some(new)
@@ -787,17 +792,10 @@ impl Checker {
                 }
                 Self::count(&mut standings, self.debounce, &m.key, l.is_some());
             }
-            let any_tested = snapshot
-                .members
-                .iter()
-                .any(|m| !m.handler.is_pass() && is_tested(&m.handler));
-            let all_down = any_tested
-                && snapshot
-                    .members
-                    .iter()
-                    .filter(|m| !m.handler.is_pass() && is_tested(&m.handler))
-                    .all(|m| standings.get(&m.key).is_some_and(|s| !s.up));
-            self.all_down.store(all_down, Ordering::Relaxed);
+            self.all_down.store(
+                Self::every_tested_down(&snapshot, &standings),
+                Ordering::Relaxed,
+            );
         }
         // The failures counted asked for this round, or come before it;
         // forgotten before the round is seen to have ended, so that a
