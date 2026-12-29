@@ -85,6 +85,9 @@ pub struct Client {
     /// Weak handles to all live sessions (active and idle) for inspection.
     live: Mutex<Vec<Weak<Session>>>,
     next_seq: AtomicU64,
+    /// Highest session sequence invalidated by a network change; sessions
+    /// at or below this number are closed and never returned to `idle`.
+    valid_after_seq: AtomicU64,
     stale_idle_threshold_ms: AtomicU64,
     /// The check, until the first session starts it: building an outbound
     /// happens outside a runtime.
@@ -110,6 +113,7 @@ impl Client {
             idle: Mutex::new(BTreeMap::new()),
             live: Mutex::new(Vec::new()),
             next_seq: AtomicU64::new(0),
+            valid_after_seq: AtomicU64::new(0),
             stale_idle_threshold_ms: AtomicU64::new(STALE_IDLE_THRESHOLD.as_millis() as u64),
             cleanup: Mutex::new(None),
         });
@@ -128,6 +132,90 @@ impl Client {
             *cleanup = Some(check.map(|_| ()).boxed());
         }
         (client, handle)
+    }
+
+    pub(super) fn connector(&self) -> &Connector {
+        &self.connector
+    }
+
+    /// Closes all idle and live sessions from the prior network and fences
+    /// in-flight streams or dials from returning old sessions to `idle`.
+    pub fn network_changed(&self) {
+        let cutoff = self.next_seq.load(Ordering::Acquire);
+        self.valid_after_seq.fetch_max(cutoff, Ordering::AcqRel);
+        let pooled: Vec<Pooled> = self
+            .idle
+            .lock()
+            .map(|mut idle| {
+                std::mem::take(&mut *idle)
+                    .into_values()
+                    .map(|e| e.session)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let active: Vec<Arc<Session>> = self
+            .live
+            .lock()
+            .map(|mut live| {
+                std::mem::take(&mut *live)
+                    .into_iter()
+                    .filter_map(|w| w.upgrade())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for entry in pooled {
+            entry.session.close();
+        }
+        for session in active {
+            session.close();
+        }
+    }
+
+    /// Closes idle sessions currently carrying no stream.
+    pub fn close_idle(&self) {
+        let pooled: Vec<Pooled> = self
+            .idle
+            .lock()
+            .map(|mut idle| {
+                std::mem::take(&mut *idle)
+                    .into_values()
+                    .map(|e| e.session)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for entry in pooled {
+            entry.session.close();
+        }
+    }
+
+    /// Evicts older idle sessions (`seq < failed_seq`) that have also
+    /// received no frame from the peer since `probe_started_at`.
+    fn evict_silent_before(&self, failed_seq: u64, probe_started_at: Instant) {
+        let evicted: Vec<Pooled> = match self.idle.lock() {
+            Ok(mut idle) => {
+                let stale_keys: Vec<u64> = idle
+                    .range(..failed_seq)
+                    .filter_map(|(&seq, entry)| {
+                        (entry.session.session.last_recv_at() < probe_started_at).then_some(seq)
+                    })
+                    .collect();
+                stale_keys
+                    .into_iter()
+                    .filter_map(|seq| idle.remove(&seq).map(|e| e.session))
+                    .collect()
+            }
+            Err(_) => return,
+        };
+        if !evicted.is_empty() {
+            debug!(
+                "anytls evicted {} older silent idle sessions before seq {}",
+                evicted.len(),
+                failed_seq
+            );
+        }
+        for entry in evicted {
+            entry.session.close();
+        }
     }
 
     /// Opens a stream whose first data is `first`.
@@ -206,9 +294,16 @@ impl Client {
         {
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let pooled = self
-                .new_session(sess)
+                .new_session(sess, seq)
                 .instrument(tracing::Span::current())
                 .await?;
+            if seq <= self.valid_after_seq.load(Ordering::Acquire) {
+                pooled.session.close();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "anytls: network changed",
+                ));
+            }
             debug!("anytls session {} to {}:{}", seq, self.server, self.port);
             let stream = pooled.session.open_stream(first).await?;
             Ok(self.lease(seq, pooled, stream))
@@ -217,10 +312,17 @@ impl Client {
         {
             let seq = self.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
             let opened = match self
-                .new_session(sess)
+                .new_session(sess, seq)
                 .instrument(tracing::Span::current())
                 .await
             {
+                Ok(pooled) if seq <= self.valid_after_seq.load(Ordering::Acquire) => {
+                    pooled.session.close();
+                    Err(io::Error::new(
+                        io::ErrorKind::ConnectionAborted,
+                        "anytls: network changed",
+                    ))
+                }
                 Ok(pooled) => {
                     debug!("anytls session {} to {}:{}", seq, self.server, self.port);
                     match pooled.session.open_stream(first).await {
@@ -260,6 +362,10 @@ impl Client {
     }
 
     fn put_idle(&self, seq: u64, pooled: Pooled) {
+        if seq <= self.valid_after_seq.load(Ordering::Acquire) {
+            pooled.session.close();
+            return;
+        }
         if !pooled.session.is_reusable() {
             return;
         }
@@ -298,7 +404,7 @@ impl Client {
 
     /// A new session, dialled in a copy of `sess`, and what the dial
     /// recorded on it.
-    async fn new_session(&self, sess: &ProxySession) -> io::Result<Pooled> {
+    async fn new_session(self: &Arc<Self>, sess: &ProxySession, seq: u64) -> io::Result<Pooled> {
         let mut sess = sess.clone();
         sess.network = Network::Tcp;
         sess.destination = SocksAddr::try_from((&self.server, self.port))?;
@@ -350,6 +456,12 @@ impl Client {
         if let Some(events) = &self.options.events {
             session.set_degrade_reporter(self.options.tag.clone(), events.clone());
         }
+        let weak_client = Arc::downgrade(self);
+        session.set_probe_timeout_listener(move |started_at| {
+            if let Some(client) = weak_client.upgrade() {
+                client.evict_silent_before(seq, started_at);
+            }
+        });
         if let Ok(mut live) = self.live.lock() {
             live.retain(|w| w.upgrade().is_some_and(|s| !s.is_closed()));
             live.push(Arc::downgrade(&session));
@@ -1075,6 +1187,145 @@ mod tests {
             "live session with slow target SYNACK must not reopen or replay"
         );
         assert!(streams.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn network_changed_clears_idle_pool_and_fences_checked_out_sessions() {
+        let (port, mut streams) = server().await;
+        let client = client(port);
+        let sess = ProxySession::default();
+
+        // Session 1 finishes and sits in `idle`.
+        let mut s1 = client.open_stream(&sess, b"A").await.unwrap();
+        let (conn1, mut served1) = accept(&mut streams, b"A").await;
+        assert_eq!(conn1, 1);
+        served1.write_all(b"ok").await.unwrap();
+        served1.shutdown().await.unwrap();
+        read_end(&mut s1, b"ok").await;
+
+        // Open a second concurrent stream so session 2 is checked out while
+        // session 1 returns to `idle`.
+        let mut s2 = client.open_stream(&sess, b"B").await.unwrap();
+        let (conn2, mut served2) = accept(&mut streams, b"B").await;
+        assert_eq!(conn2, 2);
+        drop(s1);
+        assert_eq!(client.idle.lock().unwrap().len(), 1);
+
+        // Server cleanly finishes stream 2 before `network_changed`, while
+        // `s2` is still held by the caller.
+        served2.write_all(b"ok").await.unwrap();
+        served2.shutdown().await.unwrap();
+        read_end(&mut s2, b"ok").await;
+
+        client.network_changed();
+        assert!(client.idle.lock().unwrap().is_empty());
+
+        // Dropping `s2` after `network_changed` must not re-insert session 2.
+        drop(s2);
+        assert!(
+            client.idle.lock().unwrap().is_empty(),
+            "old-generation session must not re-enter idle pool on drop"
+        );
+
+        let _s3 = client.open_stream(&sess, b"C").await.unwrap();
+        let (conn3, _served3) = accept(&mut streams, b"C").await;
+        assert_eq!(conn3, 3, "next stream after network_changed must dial anew");
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_evicts_older_silent_idle_sessions() {
+        struct BlackholeFirstN {
+            port: u16,
+            blackhole_count: usize,
+            blackhole: Arc<std::sync::atomic::AtomicBool>,
+            dials: Arc<AtomicU64>,
+        }
+
+        #[async_trait]
+        impl OutboundStreamHandler for BlackholeFirstN {
+            fn connect_addr(&self) -> OutboundConnect {
+                OutboundConnect::Proxy(
+                    Network::Tcp,
+                    "127.0.0.1".to_string(),
+                    self.port,
+                    crate::net::Dialer::system(),
+                )
+            }
+
+            async fn handle<'a>(
+                &'a self,
+                _sess: &'a ProxySession,
+                _lhs: Option<&mut AnyStream>,
+                stream: Option<AnyStream>,
+            ) -> io::Result<AnyStream> {
+                let stream = stream.ok_or_else(|| io::Error::other("nothing dialled"))?;
+                let n = self.dials.fetch_add(1, Ordering::AcqRel) as usize + 1;
+                if n <= self.blackhole_count {
+                    Ok(Box::new(BlackholeStream {
+                        inner: stream,
+                        blackhole: self.blackhole.clone(),
+                        tx_bytes: Arc::new(AtomicU64::new(0)),
+                    }))
+                } else {
+                    Ok(stream)
+                }
+            }
+        }
+
+        let (port, mut streams) = server().await;
+        let blackhole = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dials = Arc::new(AtomicU64::new(0));
+        let client = client_over(
+            port,
+            Arc::new(BlackholeFirstN {
+                port,
+                blackhole_count: 3,
+                blackhole: blackhole.clone(),
+                dials: dials.clone(),
+            }),
+        );
+        client.stale_idle_threshold_ms.store(50, Ordering::Relaxed);
+
+        // Open 3 concurrent sessions, finish all 3, and return them to `idle`.
+        let sess = ProxySession::default();
+        let mut active = Vec::new();
+        for _ in 0..3 {
+            let s = client.open_stream(&sess, b"D").await.unwrap();
+            let (_, mut served) = accept(&mut streams, b"D").await;
+            served.write_all(b"ok").await.unwrap();
+            served.shutdown().await.unwrap();
+            active.push(s);
+        }
+        for mut s in active {
+            read_end(&mut s, b"ok").await;
+        }
+        assert_eq!(client.idle.lock().unwrap().len(), 3);
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        blackhole.store(true, Ordering::Release);
+
+        // Reusing the newest session (seq 3) hits ProbeTimeout (~600 ms),
+        // transparently reopens on conn 4, and evicts older silent sessions 1 & 2.
+        let mut recovered = client.open_stream(&sess, b"D").await.unwrap();
+        let reader = tokio::spawn(async move {
+            let mut got = Vec::new();
+            let res = recovered.read_to_end(&mut got).await;
+            (res, got)
+        });
+        let (conn, mut served) = accept(&mut streams, b"D").await;
+        assert_eq!(conn, 4);
+        served.write_all(b"fresh").await.unwrap();
+        served.shutdown().await.unwrap();
+        let (res, got) = tokio::time::timeout(Duration::from_secs(5), reader)
+            .await
+            .unwrap()
+            .unwrap();
+        res.unwrap();
+        assert_eq!(got, b"fresh");
+        assert!(
+            client.idle.lock().unwrap().keys().all(|&seq| seq >= 4),
+            "older silent sessions must be evicted after single-hop probe timeout"
+        );
     }
     #[cfg(feature = "internal-udp-target-diagnostics")]
     #[tokio::test]

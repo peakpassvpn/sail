@@ -408,7 +408,7 @@ impl GroupSwitch {
 }
 
 /// Where a connection failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum DialStage {
     /// Connecting to the server or the destination.

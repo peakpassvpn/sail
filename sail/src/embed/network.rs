@@ -232,8 +232,9 @@ pub enum Event {
     Network(NetworkEvent),
     User(UserEvent),
     GroupSwitched(GroupSwitch),
-    /// `count` attempts through `failure.chain` failed since the event
-    /// before for that chain; `failure` is the last of them. A group's
+    /// `count` attempts through `failure.chain` failed at `failure.stage`
+    /// with `failure.kind` since the previous event for that
+    /// `(chain, stage, kind)` key; `failure` is the last of them. A group's
     /// member that failed is one, the group going on to another, see
     /// `DialFailure::more_to_try`.
     DialFailed {
@@ -683,8 +684,9 @@ fn coalesce(
 ) -> impl Stream<Item = Event> + Send + 'static {
     use std::collections::HashMap;
     use tokio::time::Instant;
-    // chain -> (the window's end, the failures counted in it, the last)
-    type Open = HashMap<String, (Instant, u64, Option<DialFailure>)>;
+    // (chain, stage, kind) -> (the window's end, the failures counted in it, the last)
+    type Key = (String, DialStage, std::io::ErrorKind);
+    type Open = HashMap<Key, (Instant, u64, Option<DialFailure>)>;
     futures::stream::unfold(
         (Box::pin(events), Open::new(), false),
         move |(mut events, mut open, mut done)| async move {
@@ -695,10 +697,10 @@ fn coalesce(
                 let due = open
                     .iter()
                     .filter(|(_, (end, _, _))| *end <= now)
-                    .map(|(chain, _)| chain.clone())
+                    .map(|(key, _)| key.clone())
                     .collect::<Vec<_>>();
-                for chain in due {
-                    if let Some((_, count, Some(last))) = open.remove(&chain) {
+                for key in due {
+                    if let Some((_, count, Some(last))) = open.remove(&key) {
                         if count > 0 {
                             let event = Event::DialFailed {
                                 failure: last,
@@ -727,13 +729,14 @@ fn coalesce(
                     None => done = true,
                     Some(Event::DialFailed { failure, .. }) => {
                         let now = Instant::now();
-                        match open.get_mut(&failure.chain) {
+                        let key = (failure.chain.clone(), failure.stage, failure.kind);
+                        match open.get_mut(&key) {
                             Some((end, count, last)) if *end > now => {
                                 *count += 1;
                                 *last = Some(failure);
                             }
                             _ => {
-                                open.insert(failure.chain.clone(), (now + window, 0, None));
+                                open.insert(key, (now + window, 0, None));
                                 let event = Event::DialFailed { failure, count: 1 };
                                 return Some((event, (events, open, done)));
                             }
@@ -816,6 +819,61 @@ mod tests {
         assert_eq!(count(out.next().await.unwrap()), ("sel>jp".into(), 1));
         // The window closes: the four after the first, as one.
         assert_eq!(count(out.next().await.unwrap()), ("sel>hk".into(), 4));
+        drop(tx);
+        assert!(out.next().await.is_none());
+    }
+
+    /// Failures on the same chain with distinct stages or `ErrorKind`
+    /// values do not overwrite one another inside the coalescing window.
+    #[tokio::test]
+    async fn dial_failures_keep_distinct_stages_and_error_kinds_apart() {
+        let (tx, rx) = futures::channel::mpsc::unbounded();
+        let mut out = Box::pin(coalesce(rx, std::time::Duration::from_millis(100)));
+        let mk = |stage: DialStage, kind: std::io::ErrorKind| Event::DialFailed {
+            failure: DialFailure::new("sel>hk".into(), "example.com:443".into(), kind, stage),
+            count: 1,
+        };
+        for _ in 0..3 {
+            tx.unbounded_send(mk(DialStage::Dial, std::io::ErrorKind::TimedOut))
+                .unwrap();
+        }
+        for _ in 0..2 {
+            tx.unbounded_send(mk(DialStage::Transfer, std::io::ErrorKind::ConnectionReset))
+                .unwrap();
+        }
+        tx.unbounded_send(mk(DialStage::Dial, std::io::ErrorKind::NetworkUnreachable))
+            .unwrap();
+
+        let unpack = |e: Event| match e {
+            Event::DialFailed { failure, count } => (failure.stage, failure.kind, count),
+            other => panic!("{:?}", other),
+        };
+        // First of each distinct (chain, stage, kind) arrives immediately.
+        assert_eq!(
+            unpack(out.next().await.unwrap()),
+            (DialStage::Dial, std::io::ErrorKind::TimedOut, 1)
+        );
+        assert_eq!(
+            unpack(out.next().await.unwrap()),
+            (DialStage::Transfer, std::io::ErrorKind::ConnectionReset, 1)
+        );
+        assert_eq!(
+            unpack(out.next().await.unwrap()),
+            (DialStage::Dial, std::io::ErrorKind::NetworkUnreachable, 1)
+        );
+        // Window expiry emits the remaining counts for the two repeated keys without cross-overwriting.
+        let mut rest = vec![
+            unpack(out.next().await.unwrap()),
+            unpack(out.next().await.unwrap()),
+        ];
+        rest.sort_by_key(|&(_, _, c)| c);
+        assert_eq!(
+            rest,
+            vec![
+                (DialStage::Transfer, std::io::ErrorKind::ConnectionReset, 1),
+                (DialStage::Dial, std::io::ErrorKind::TimedOut, 2),
+            ]
+        );
         drop(tx);
         assert!(out.next().await.is_none());
     }

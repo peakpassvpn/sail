@@ -51,7 +51,7 @@ const SYNACK_TIMEOUT: Duration = Duration::from_secs(3);
 /// Silence since the last received frame at or past which opening a new
 /// stream piggybacks a `CMD_HEART_REQUEST` in the same write batch and
 /// checks single-hop liveness before waiting the full `SYNACK_TIMEOUT`.
-pub(crate) const STALE_IDLE_THRESHOLD: Duration = Duration::from_secs(15);
+pub(crate) const STALE_IDLE_THRESHOLD: Duration = Duration::from_secs(3);
 /// Default liveness probe timeout before a single-hop SRTT is known.
 const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
 /// Bounds on `3 * srtt` for the stale-session liveness check.
@@ -91,6 +91,9 @@ struct Proto {
     min_rtt_us: AtomicU64,
     /// Optional outbound degradation reporter.
     degrade: OnceLock<(Arc<str>, crate::control::events::EventHub)>,
+    /// Optional listener notified with the probe start timestamp when a
+    /// reused session fails its single-hop liveness probe.
+    on_probe_timeout: OnceLock<Box<dyn Fn(Instant) + Send + Sync>>,
     /// The client's settings, sent with its first stream.
     settings: Mutex<Option<BytesMut>>,
 }
@@ -109,6 +112,7 @@ impl Proto {
             srtt_us: AtomicU64::new(0),
             min_rtt_us: AtomicU64::new(0),
             degrade: OnceLock::new(),
+            on_probe_timeout: OnceLock::new(),
             settings: Mutex::new(settings),
         })
     }
@@ -655,6 +659,22 @@ impl Session {
         self.proto.idle_since_recv()
     }
 
+    /// Monotonic timestamp when the last valid frame or payload chunk was
+    /// decoded from the peer (or session creation before the first frame).
+    pub(crate) fn last_recv_at(&self) -> Instant {
+        self.proto.created_at
+            + Duration::from_millis(self.proto.last_recv_ms.load(Ordering::Acquire))
+    }
+
+    /// Registers a callback invoked with the probe's start timestamp when a
+    /// reused session fails its single-hop liveness check.
+    pub(crate) fn set_probe_timeout_listener(
+        &self,
+        listener: impl Fn(Instant) + Send + Sync + 'static,
+    ) {
+        let _ = self.proto.on_probe_timeout.set(Box::new(listener));
+    }
+
     /// Weak reference to the underlying `muxcore::Session` for inbound
     /// carrier inspection and idle rotation.
     #[allow(dead_code)]
@@ -719,10 +739,11 @@ impl Session {
     ) -> io::Result<Stream> {
         let peer_v2 = self.proto.peer_version.load(Ordering::Acquire) >= 2;
         let stale_probe = if peer_v2 && self.idle_since_recv() >= stale_after {
+            let started_at = Instant::now();
             let gen_before = self.proto.recv_generation.load(Ordering::Acquire);
             let timeout = self.proto.probe_timeout();
             self.proto.arm_rtt_sample();
-            Some((gen_before, timeout))
+            Some((gen_before, timeout, started_at))
         } else {
             None
         };
@@ -747,11 +768,11 @@ impl Session {
     /// or `CMD_SYNACK`), then allows the remainder of `SYNACK_TIMEOUT` for
     /// slow target dials. Stream `id`, which waits for it, hears that it
     /// was why (`Stream::synack_missed`).
-    fn watch_synack(self: &Arc<Self>, id: u32, probe: Option<(u64, Duration)>) {
+    fn watch_synack(self: &Arc<Self>, id: u32, probe: Option<(u64, Duration, Instant)>) {
         let session = Arc::downgrade(self);
         crate::runtime::scope::spawn("anytls synack watch", async move {
             let remaining = match probe {
-                Some((gen_before, probe_timeout)) => {
+                Some((gen_before, probe_timeout, started_at)) => {
                     tokio::time::sleep(probe_timeout).await;
                     let Some(live) = session.upgrade() else {
                         return;
@@ -771,6 +792,9 @@ impl Session {
                                 },
                             );
                             live.proto.synack_missed.store(id, Ordering::Release);
+                            if let Some(listener) = live.proto.on_probe_timeout.get() {
+                                listener(started_at);
+                            }
                             live.close();
                         }
                         return;
@@ -1383,7 +1407,10 @@ mod tests {
             let _first = session.core.open_with(b"first").await.unwrap();
             let second = session.core.open_with(b"second").await.unwrap();
             let before = session.proto.recv_generation.load(Ordering::Acquire);
-            session.watch_synack(second.id(), Some((before, MIN_PROBE_TIMEOUT)));
+            session.watch_synack(
+                second.id(),
+                Some((before, MIN_PROBE_TIMEOUT, Instant::now())),
+            );
             if responds {
                 receive_control(&session, CMD_HEART_RESPONSE, 0);
             }

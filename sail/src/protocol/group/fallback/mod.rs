@@ -194,20 +194,22 @@ fn dependencies(tag: &str, options: &Options) -> Result<Vec<String>> {
 }
 
 /// The member the group goes to, of members `up` or not: the one
-/// `pinned`, while it is up; else the first up, in order; else, every
-/// member down, `first`, as Mihomo's fallback takes its first
-/// (adapter/outboundgroup/fallback.go, `findAliveProxy`).
+/// `pinned`, while it is up or when every member is down together; else
+/// the first up, in order; else, every member down, `first`, as Mihomo's
+/// fallback takes its first (adapter/outboundgroup/fallback.go,
+/// `findAliveProxy`).
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Choice {
     pub member: usize,
-    /// The pinned member is down: the pin goes.
+    /// The pinned member is down while another is up: the pin goes.
     pub unpin: bool,
 }
 
 pub(crate) fn choose(up: &[bool], pinned: Option<usize>, first: usize) -> Choice {
-    let unpin = pinned.is_some_and(|p| !up[p]);
+    let any_up = up.iter().any(|&u| u);
+    let unpin = any_up && pinned.is_some_and(|p| !up[p]);
     let member = pinned
-        .filter(|&p| up[p])
+        .filter(|&p| up[p] || !any_up)
         .or_else(|| up.iter().position(|&u| u))
         .unwrap_or(first);
     Choice { member, unpin }
@@ -978,7 +980,7 @@ mod tests {
                 unpin: false
             }
         );
-        // Down: unpinned, and the group goes by itself.
+        // Down while another is up: unpinned, and the group goes by itself.
         let gone = choose(&[true, true, false], Some(2), 0);
         assert_eq!(
             gone,
@@ -987,12 +989,14 @@ mod tests {
                 unpin: true
             }
         );
+        // Every member down together (local blackout): the pin stays until
+        // a round finds another member up while the pinned one stays down.
         let all_down = choose(&[false, false], Some(1), 0);
         assert_eq!(
             all_down,
             Choice {
-                member: 0,
-                unpin: true
+                member: 1,
+                unpin: false
             }
         );
     }
@@ -1230,10 +1234,37 @@ mod tests {
         assert_eq!(h.on(), "a");
         h.pin().pin("c").unwrap();
         assert_eq!(h.on(), "c");
-        // A failed round of two keeps the pin; a member down drops it.
+        // A failed round of two keeps the pin; a member down while others
+        // stand drops it.
         assert_eq!(h.round(&[PASS, PASS, FAIL]), "c");
         assert_eq!(h.pin().pinned().as_deref(), Some("c"));
         assert_eq!(h.unreachable("c"), "b");
+        assert_eq!(h.pin().pinned(), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_all_down_blackout_keeps_the_pin_until_another_member_recovers() {
+        let h = Harness::new(2, 2, Duration::ZERO);
+        assert_eq!(h.round(&[PASS, PASS, PASS]), "a");
+        h.pin().pin("c").unwrap();
+        assert_eq!(h.on(), "c");
+
+        // Two all-failing rounds take every member down together: the pin holds.
+        assert_eq!(h.round(&[FAIL, FAIL, FAIL]), "c");
+        assert_eq!(h.round(&[FAIL, FAIL, FAIL]), "c");
+        assert_eq!(h.pin().pinned().as_deref(), Some("c"));
+
+        // Connectivity returns for all members: the pin still holds on [c].
+        assert_eq!(h.round(&[PASS, PASS, PASS]), "c");
+        assert_eq!(h.round(&[PASS, PASS, PASS]), "c");
+        assert_eq!(h.pin().pinned().as_deref(), Some("c"));
+
+        // Another blackout, after which [a] answers while [c] stays down:
+        // now [c] is unpinned and [a] takes over.
+        assert_eq!(h.round(&[FAIL, FAIL, FAIL]), "c");
+        assert_eq!(h.round(&[FAIL, FAIL, FAIL]), "c");
+        assert_eq!(h.pin().pinned().as_deref(), Some("c"));
+        assert_eq!(h.round(&[PASS, FAIL, FAIL]), "a");
         assert_eq!(h.pin().pinned(), None);
     }
 

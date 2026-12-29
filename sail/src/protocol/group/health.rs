@@ -273,6 +273,9 @@ pub struct Checker {
     /// Whether the next round runs even though the group is idle: the
     /// network changed.
     forced: AtomicBool,
+    /// Whether every tested member currently stands down, so the next
+    /// successful real connection wakes a recovery check.
+    all_down: AtomicBool,
     on_tested: OnTested,
     /// The test loop, until there is a runtime to spawn it on.
     task: Mutex<Option<BoxFuture<'static, ()>>>,
@@ -312,6 +315,7 @@ impl Checker {
             last_used: Mutex::new(Instant::now()),
             wake: Notify::new(),
             forced: AtomicBool::new(false),
+            all_down: AtomicBool::new(false),
             on_tested,
             task: Mutex::new(None),
         });
@@ -508,8 +512,27 @@ impl Checker {
                 self.tag, member.name
             );
         }
+        let snapshot = self.members.load();
+        if self.every_tested_down(&snapshot) {
+            self.all_down.store(true, Ordering::Relaxed);
+        }
         self.retest();
         was_up
+    }
+
+    fn every_tested_down(&self, snapshot: &Snapshot) -> bool {
+        let standings = self.standings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any_tested = false;
+        for m in &snapshot.members {
+            if m.handler.is_pass() || !is_tested(&m.handler) {
+                continue;
+            }
+            any_tested = true;
+            if standings.get(&m.key).is_none_or(|s| s.up) {
+                return false;
+            }
+        }
+        any_tested
     }
 
     /// A test of `member` made elsewhere, through the API, ended at `at`:
@@ -621,13 +644,22 @@ impl Checker {
 
     /// A connection through a member succeeded: the failures counted are
     /// forgotten, unless a round of tests is under way, which forgets them
-    /// as it ends; as Mihomo's `onDialSuccess`.
+    /// as it ends; as Mihomo's `onDialSuccess`. When every tested member
+    /// stood down, wakes a recovery check so healthy standings return
+    /// without waiting for the full check interval.
     #[cfg(any(feature = "outbound-urltest", feature = "outbound-fallback"))]
     pub fn succeeded(&self) {
         if self.round.try_lock().is_ok() {
             if let Ok(mut f) = self.failures.lock() {
                 f.reset();
             }
+        }
+        if self.all_down.load(Ordering::Relaxed) && self.all_down.swap(false, Ordering::Relaxed) {
+            debug!(
+                "[{}] a connection succeeded while all members stood down, tests again",
+                self.tag
+            );
+            self.retest();
         }
     }
 
@@ -755,6 +787,17 @@ impl Checker {
                 }
                 Self::count(&mut standings, self.debounce, &m.key, l.is_some());
             }
+            let any_tested = snapshot
+                .members
+                .iter()
+                .any(|m| !m.handler.is_pass() && is_tested(&m.handler));
+            let all_down = any_tested
+                && snapshot
+                    .members
+                    .iter()
+                    .filter(|m| !m.handler.is_pass() && is_tested(&m.handler))
+                    .all(|m| standings.get(&m.key).is_some_and(|s| !s.up));
+            self.all_down.store(all_down, Ordering::Relaxed);
         }
         // The failures counted asked for this round, or come before it;
         // forgotten before the round is seen to have ended, so that a
@@ -1214,6 +1257,37 @@ pub(crate) mod tests {
         // Back: tested at once.
         network.detected(on("en0"), ChangeReason::State);
         checker.network_changed();
+        settle().await;
+        assert_eq!(rounds.load(Ordering::Relaxed), 2);
+    }
+
+    #[cfg(any(feature = "outbound-urltest", feature = "outbound-fallback"))]
+    #[tokio::test(start_paused = true)]
+    async fn a_success_after_every_member_failed_wakes_a_retest() {
+        let network = Network::default();
+        network.detected(on("en0"), ChangeReason::State);
+        let rounds = Arc::new(AtomicUsize::new(0));
+        let (checker, _abort) = with(
+            outbounds(&["a", "b"]),
+            &network,
+            None,
+            Default::default(),
+            Box::new({
+                let rounds = rounds.clone();
+                move |_, _, _| {
+                    rounds.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        settle().await;
+        assert_eq!(rounds.load(Ordering::Relaxed), 1);
+
+        // Both tested members fail their probe (`AllDown`), arming `all_down`;
+        // past `MIN_RETEST`, one real connection succeeding wakes a recovery
+        // round without waiting for `DEFAULT_INTERVAL`.
+        tokio::time::sleep(MIN_RETEST + Duration::from_secs(1)).await;
+        assert_eq!(rounds.load(Ordering::Relaxed), 1);
+        checker.succeeded();
         settle().await;
         assert_eq!(rounds.load(Ordering::Relaxed), 2);
     }

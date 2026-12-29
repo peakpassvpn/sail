@@ -144,6 +144,21 @@ impl OutboundStreamHandler for StreamHandler {
         OutboundConnect::Unknown
     }
 
+    /// Closes pooled and live sessions from the prior network, and notifies
+    /// the layers beneath. The datagram handler shares the client and
+    /// leaves this to the stream handler.
+    fn network_changed(&self, change: &crate::net::network::NetworkChange) {
+        self.client.network_changed();
+        self.client.connector().network_changed(change);
+    }
+
+    /// Closes idle sessions without streams, and notifies the layers
+    /// beneath.
+    fn close_idle(&self) {
+        self.client.close_idle();
+        self.client.connector().close_idle();
+    }
+
     async fn handle<'a>(
         &'a self,
         sess: &'a Session,
