@@ -17,11 +17,13 @@
 
 use std::io;
 use std::pin::Pin;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context, Poll};
 
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
+use portable_atomic::AtomicU64;
 use serde_derive::Deserialize;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
@@ -29,6 +31,7 @@ use crate::adapter::outbound::HandlerBuilder;
 use crate::adapter::registry::{OutboundContext, OutboundFactory, OutboundRegistry};
 use crate::adapter::*;
 use crate::common::secret::Secret;
+use crate::net::dial::BoundInterface;
 use crate::protocol::anytls::session::PaddingCell;
 use crate::session::{ConnectionState, Session, SocksAddr};
 use crate::transport::idle::{self, Idle};
@@ -122,6 +125,7 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         events: ctx.env.events.clone(),
         sessions: Mutex::new(Vec::new()),
         dials: Arc::new(Dials::new(STREAMS_PER_SESSION, DIAL_TIMEOUT)),
+        network: AtomicU64::new(0),
         check: Mutex::new(None),
     });
     ctx.env.outbound_carriers.register(
@@ -136,11 +140,19 @@ fn build(ctx: &mut OutboundContext<'_>) -> Result<AnyOutboundHandler> {
         .build())
 }
 
+/// A session shared across streams, and the egress its dial recorded.
+#[derive(Clone)]
+struct SharedSession {
+    session: Arc<muxcore::Session>,
+    bound: Arc<BoundInterface>,
+}
+
 /// A session, and since when it has had no streams.
 struct Pooled {
     /// The pool's handle: dropped, the session takes no more streams and
     /// ends with its last.
     session: Arc<muxcore::Session>,
+    bound: Arc<BoundInterface>,
     idle: Idle,
 }
 
@@ -157,31 +169,61 @@ pub(crate) struct Client {
     sessions: Mutex<Vec<Pooled>>,
     /// Sessions being dialled, which streams wait for: their lock is taken
     /// before `sessions`' where both are.
-    dials: Arc<Dials<Arc<muxcore::Session>>>,
+    dials: Arc<Dials<SharedSession>>,
+    /// Monotonic counter incremented on `network_changed`; dials begun on
+    /// an earlier generation are closed rather than pooled.
+    network: AtomicU64,
     /// The idle check, started with the first session.
     check: Mutex<Option<idle::Check>>,
 }
 
 impl Client {
     /// Drops the sessions that take no more streams, and closes those that
-    /// have had none for the idle timeout.
+    /// have had none for `timeout`.
+    fn close_idle_for(&self, timeout: std::time::Duration, now: tokio::time::Instant) {
+        let to_close: Vec<Arc<muxcore::Session>> = {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            let mut closing = Vec::new();
+            sessions.retain_mut(|p| {
+                if !p.session.is_reusable() {
+                    return false;
+                }
+                if p.idle.expired(p.session.num_streams(), now, timeout) {
+                    closing.push(p.session.clone());
+                    return false;
+                }
+                true
+            });
+            closing
+        };
+        for session in to_close {
+            session.close();
+        }
+    }
+
     fn check(&self, now: tokio::time::Instant) {
-        let timeout = self.tuning.idle_timeout;
-        let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        sessions.retain_mut(|p| {
-            if !p.session.is_reusable() {
-                return false;
-            }
-            if p.idle.expired(p.session.num_streams(), now, timeout) {
-                p.session.close();
-                return false;
-            }
-            true
-        });
+        self.close_idle_for(self.tuning.idle_timeout, now);
+    }
+
+    /// Closes sessions that carry no stream at once.
+    fn close_idle(&self) {
+        self.close_idle_for(std::time::Duration::ZERO, tokio::time::Instant::now());
+    }
+
+    /// Closes every kept session and detaches in-flight dials from the
+    /// prior network so subsequent streams dial on the new one.
+    fn network_changed(&self) {
+        self.network.fetch_add(1, Ordering::AcqRel);
+        self.dials.reset();
+        let drained: Vec<Pooled> =
+            std::mem::take(&mut *self.sessions.lock().unwrap_or_else(|e| e.into_inner()));
+        for pooled in drained {
+            pooled.session.close();
+        }
     }
 
     /// A session with room for another stream, if one is kept.
-    fn kept(&self) -> Option<Arc<muxcore::Session>> {
+    fn kept(&self) -> Option<SharedSession> {
         let sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let found = sessions
             .iter()
@@ -189,12 +231,15 @@ impl Client {
                 p.session.is_reusable()
                     && p.session.num_streams() < STREAMS_PER_SESSION.min(p.session.stream_limit())
             })
-            .map(|p| p.session.clone());
-        if let Some(ref session) = found {
+            .map(|p| SharedSession {
+                session: p.session.clone(),
+                bound: p.bound.clone(),
+            });
+        if let Some(ref shared) = found {
             tracing::debug!(
                 event = "sail_outbound_session_reuse",
                 label = %self.label,
-                active_streams = session.num_streams(),
+                active_streams = shared.session.num_streams(),
             );
         }
         found
@@ -203,7 +248,7 @@ impl Client {
     /// A session for one more stream: a kept one with room, or one being
     /// dialled with room, or a new one dialled for it and the streams that
     /// come while it is (`dials`).
-    async fn session(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
+    async fn session(self: &Arc<Self>, sess: &Session) -> io::Result<SharedSession> {
         let client = self.clone();
         let sess = sess.clone();
         match self
@@ -230,8 +275,9 @@ impl Client {
     }
 
     /// A new session, kept for the streams after this one.
-    async fn dial(self: &Arc<Self>, sess: &Session) -> io::Result<Arc<muxcore::Session>> {
+    async fn dial(self: &Arc<Self>, sess: &Session) -> io::Result<SharedSession> {
         let started = std::time::Instant::now();
+        let network = self.network.load(Ordering::Acquire);
         let mut sess = sess.clone();
         sess.destination = self.server.clone();
         sess.forget_sniffed();
@@ -259,6 +305,7 @@ impl Client {
                 return Err(e);
             }
         };
+        let bound = Arc::new(BoundInterface::of(&sess));
         let exporter = sess
             .state
             .get::<KeyingMaterial>()
@@ -312,14 +359,23 @@ impl Client {
             ));
         }
         drop(check);
-        self.sessions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(Pooled {
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            if self.network.load(Ordering::Acquire) != network {
+                drop(sessions);
+                session.close();
+                return Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    "sail: network changed",
+                ));
+            }
+            sessions.push(Pooled {
                 session: session.clone(),
+                bound: bound.clone(),
                 idle: Idle::default(),
             });
-        Ok(session)
+        }
+        Ok(SharedSession { session, bound })
     }
 
     /// A stream to `sess.destination`, its header written.
@@ -338,25 +394,35 @@ impl Client {
         };
         let header = stream_header(network, &sess.destination)?;
         let stream = if sess.new_conn_once {
-            let mut stream = self.dial(sess).await?.open().await?;
+            let shared = self.dial(sess).await?;
+            let mut stream = shared.session.open().await?;
             stream.write_all(&header).await?;
+            shared.bound.onto(sess);
             stream
         } else {
-            let first = match self.session(sess).await?.open().await {
-                Ok(mut stream) => match stream.write_all(&header).await {
-                    Ok(()) => Ok(stream),
-                    Err(e) if muxcore::is_unprocessed(&e) => Err(e),
-                    Err(e) => return Err(e),
-                },
-                Err(e) => Err(e),
+            let first = {
+                let shared = self.session(sess).await?;
+                match shared.session.open().await {
+                    Ok(mut stream) => match stream.write_all(&header).await {
+                        Ok(()) => {
+                            shared.bound.onto(sess);
+                            Ok(stream)
+                        }
+                        Err(e) if muxcore::is_unprocessed(&e) => Err(e),
+                        Err(e) => return Err(e),
+                    },
+                    Err(e) => Err(e),
+                }
             };
             match first {
                 Ok(stream) => stream,
                 // Gone since it was found or dialled, or the server sent
                 // GOAWAY before processing this stream: open on another.
                 Err(_) => {
-                    let mut stream = self.session(sess).await?.open().await?;
+                    let shared = self.session(sess).await?;
+                    let mut stream = shared.session.open().await?;
                     stream.write_all(&header).await?;
+                    shared.bound.onto(sess);
                     stream
                 }
             }
@@ -408,6 +474,20 @@ struct StreamHandler {
 impl OutboundStreamHandler for StreamHandler {
     fn connect_addr(&self) -> OutboundConnect {
         OutboundConnect::Unknown
+    }
+
+    /// Closes kept sessions and detaches dials from the prior network, and
+    /// notifies the layers beneath. The UoT datagram handler wraps this
+    /// stream handler without forwarding lifecycle hooks, so this runs once.
+    fn network_changed(&self, change: &crate::net::network::NetworkChange) {
+        self.client.network_changed();
+        self.client.connector.network_changed(change);
+    }
+
+    /// Closes sessions carrying no stream, and notifies the layers beneath.
+    fn close_idle(&self) {
+        self.client.close_idle();
+        self.client.connector.close_idle();
     }
 
     async fn handle<'a>(
@@ -525,5 +605,86 @@ mod tests {
             "certificate_sha256": [pin]
         }));
         assert!(ok.is_ok(), "pinned TLS should succeed: {:?}", ok.err());
+    }
+
+    #[tokio::test]
+    async fn close_idle_and_network_changed_manage_pooled_sessions() {
+        use super::*;
+
+        let make_pair = || {
+            let (a, b) = tokio::io::duplex(64 << 10);
+            let scheme = Arc::new(codec::default_scheme());
+            let client_codec = Arc::new(Sail {
+                role: Role::Client(Arc::new(RwLock::new(scheme.clone()))),
+            });
+            let server_codec = Arc::new(Sail {
+                role: Role::server(scheme, false),
+            });
+            let (c_sess, _) = muxcore::Session::new(a, client_codec, false, Tuning::default(), "c");
+            let (s_sess, accept) =
+                muxcore::Session::new(b, server_codec, true, Tuning::default(), "s");
+            (Arc::new(c_sess), s_sess, accept)
+        };
+
+        let dns = crate::app::dns::DnsClient::new(
+            &Default::default(),
+            Default::default(),
+            &Default::default(),
+        )
+        .unwrap()
+        .into_shared();
+        let direct = HandlerBuilder::default().tag("d".into()).build();
+        let client = Arc::new(Client {
+            server: SocksAddr::try_from(("127.0.0.1", 443)).unwrap(),
+            token: Secret([7u8; 32]),
+            connector: Connector::around(direct, dns),
+            padding: Arc::new(RwLock::new(Arc::new(codec::default_scheme()))),
+            tuning: Tuning::default().parking(),
+            tag: "sail-test".into(),
+            label: "outbound=sail-test".into(),
+            events: Default::default(),
+            sessions: Mutex::new(Vec::new()),
+            dials: Arc::new(Dials::new(STREAMS_PER_SESSION, DIAL_TIMEOUT)),
+            network: AtomicU64::new(0),
+            check: Mutex::new(None),
+        });
+
+        let (idle_sess, _s1, _a1) = make_pair();
+        let (busy_sess, _s2, _a2) = make_pair();
+        let _open_stream = busy_sess.open().await.unwrap();
+        let bound = Arc::new(BoundInterface::default());
+        {
+            let mut sessions = client.sessions.lock().unwrap();
+            sessions.push(Pooled {
+                session: idle_sess.clone(),
+                bound: bound.clone(),
+                idle: Idle::default(),
+            });
+            sessions.push(Pooled {
+                session: busy_sess.clone(),
+                bound,
+                idle: Idle::default(),
+            });
+        }
+
+        // `close_idle` closes only the zero-stream session and keeps the busy one.
+        let handler = StreamHandler {
+            client: client.clone(),
+        };
+        handler.close_idle();
+        assert!(idle_sess.is_closed());
+        assert!(!busy_sess.is_closed());
+        assert_eq!(client.sessions.lock().unwrap().len(), 1);
+
+        // `network_changed` closes remaining sessions and bumps the generation.
+        handler.network_changed(&crate::net::network::NetworkChange {
+            generation: 1,
+            reason: crate::net::network::ChangeReason::HostPush,
+            old: Default::default(),
+            new: Default::default(),
+        });
+        assert!(busy_sess.is_closed());
+        assert!(client.sessions.lock().unwrap().is_empty());
+        assert_eq!(client.network.load(Ordering::Acquire), 1);
     }
 }

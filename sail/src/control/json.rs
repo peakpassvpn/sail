@@ -547,8 +547,8 @@ impl GroupSwitch {
     }
 }
 
-/// Dials through a chain failed: the dial event, one for each chain a
-/// second at most.
+/// Dials through a chain failed: the dial event, coalesced per
+/// `(chain, stage, kind)` over a one-second window.
 #[derive(Serialize, Clone, PartialEq, Eq, Debug)]
 pub struct DialFailed {
     /// The outbounds, the group first.
@@ -561,7 +561,8 @@ pub struct DialFailed {
     pub stage: String,
     /// Whether a group goes on to another member.
     pub more_to_try: bool,
-    /// The failures through the chain since its event before.
+    /// The failures for this `(chain, stage, error)` key since its event
+    /// before.
     pub count: u64,
 }
 

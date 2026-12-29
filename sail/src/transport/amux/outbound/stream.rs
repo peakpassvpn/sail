@@ -254,6 +254,29 @@ impl OutboundStreamHandler for Handler {
         OutboundConnect::Unknown
     }
 
+    /// Closes every pooled session and notifies the sub-transports beneath.
+    fn network_changed(&self, change: &crate::net::network::NetworkChange) {
+        fn reset(connectors: &mut Vec<Pooled>) {
+            for pooled in connectors.drain(..) {
+                pooled.connector.close();
+            }
+        }
+        match self.manager.connectors.try_lock() {
+            Ok(mut connectors) => reset(&mut connectors),
+            Err(_) => {
+                let connectors = self.manager.connectors.clone();
+                if tokio::runtime::Handle::try_current().is_ok() {
+                    crate::runtime::scope::spawn("amux reset", async move {
+                        reset(&mut *connectors.lock().await)
+                    });
+                }
+            }
+        }
+        for actor in &self.manager.actors {
+            actor.network_changed(change);
+        }
+    }
+
     /// The sessions with no stream close.
     fn close_idle(&self) {
         let now = tokio::time::Instant::now();
@@ -268,6 +291,9 @@ impl OutboundStreamHandler for Handler {
                     });
                 }
             }
+        }
+        for actor in &self.manager.actors {
+            actor.close_idle();
         }
     }
 
@@ -430,5 +456,28 @@ mod tests {
         assert_eq!(manager.connectors.lock().await.len(), 1);
         assert!(ended.try_recv().is_err(), "the server saw an end");
         drop(open);
+    }
+
+    #[tokio::test]
+    async fn network_changed_closes_pooled_sessions() {
+        let (port, mut ended) = finishing_server().await;
+        let handler = Handler {
+            manager: manager_to(port),
+        };
+        let _open = handler
+            .manager
+            .new_stream(&Session::default())
+            .await
+            .unwrap();
+        assert_eq!(handler.manager.connectors.lock().await.len(), 1);
+        handler.network_changed(&crate::net::network::NetworkChange {
+            generation: 1,
+            reason: crate::net::network::ChangeReason::HostPush,
+            old: Default::default(),
+            new: Default::default(),
+        });
+        assert!(handler.manager.connectors.lock().await.is_empty());
+        let seen = tokio::time::timeout(Duration::from_secs(5), ended.recv()).await;
+        assert!(matches!(seen, Ok(Some(()))), "the server saw no reset");
     }
 }

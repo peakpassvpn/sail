@@ -56,6 +56,13 @@ impl<T: Clone + Send + Sync + 'static> Dials<T> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Detaches any dials currently under way so callers arriving after a
+    /// network change start a fresh dial instead of joining one on the
+    /// prior network.
+    pub(crate) fn reset(&self) {
+        self.lock().under_way.clear();
+    }
+
     /// What `kept` finds, or the outcome of a dial under way with room, or
     /// of `dial`, started now. `kept` is asked with the dials locked, so
     /// that a dial that ends meanwhile, its session kept, is found there.
@@ -281,5 +288,29 @@ mod tests {
         let e = dials.get(|| None, || fake.dial(false)).await.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::TimedOut);
         assert!(dials.waiting().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reset_detaches_in_flight_dials_for_subsequent_callers() {
+        let dials = Arc::new(Dials::<usize>::new(8, Duration::from_secs(5)));
+        let fake = Arc::new(Fake::new());
+        let first = {
+            let (dials, fake) = (dials.clone(), fake.clone());
+            tokio::spawn(async move { dials.get(|| None, || fake.dial(false)).await })
+        };
+        settle().await;
+        assert_eq!(fake.started.load(Ordering::SeqCst), 1);
+        dials.reset();
+        assert!(dials.waiting().is_empty());
+
+        let second = {
+            let (dials, fake) = (dials.clone(), fake.clone());
+            tokio::spawn(async move { dials.get(|| None, || fake.dial(false)).await })
+        };
+        settle().await;
+        assert_eq!(fake.started.load(Ordering::SeqCst), 2);
+        fake.go.notify_waiters();
+        assert_eq!(first.await.unwrap().unwrap(), 0);
+        assert_eq!(second.await.unwrap().unwrap(), 1);
     }
 }
